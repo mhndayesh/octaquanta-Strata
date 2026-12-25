@@ -126,6 +126,9 @@ void tc8_codes(const TcArgs& a, int min_nt = 0) {
     if (a.mask & (1u << 8)) tc8_run<DN, NS, TN, 8>(a, min_nt);
     if (a.mask & (1u << 9)) tc8_run<DN, NS, TN, 9>(a, min_nt);
     if (a.mask & (1u << 10)) tc8_run<DN, NS, TN, 10>(a, min_nt);
+    if (a.mask & (1u << 11)) tc8_run<DN, NS, TN, 11>(a, min_nt);
+    if (a.mask & (1u << 12)) tc8_run<DN, NS, TN, 12>(a, min_nt);
+    if (a.mask & (1u << 13)) tc8_run<DN, NS, TN, 13>(a, min_nt);
 }
 template <bool DN, int NS>
 void tc8_tn(const TcArgs& a) {

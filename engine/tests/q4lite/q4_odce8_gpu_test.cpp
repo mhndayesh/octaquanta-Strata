@@ -2,6 +2,7 @@
 #include "q4_codec.hpp"
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
+#include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -736,6 +737,202 @@ static bool test_cpu_vs_gpu_parity(int code, const char* name) {
     return max_dec == 0.0f && max_dot < 1e-4f;
 }
 
+static void bench_tier2_moe_speed() {
+    std::printf("\n=== RX 9070 XT Routed MoE Speed Benchmark (E=256, D=2048, I=512, top_k=8, cold VRAM) ===\n");
+    const int E = 256, D = 2048, I = 512, top_k = 8;
+    const int max_N = 128, max_P = max_N * top_k;
+    const int sx_b = (2 * I + 255) & ~255;
+
+    std::vector<int8_t> h_s512(I), h_s2048(D);
+    for (auto& s : h_s512) s = (xorshift32() & 1u) ? 1 : -1;
+    for (auto& s : h_s2048) s = (xorshift32() & 1u) ? 1 : -1;
+    std::vector<float> h_x(static_cast<size_t>(max_N) * D);
+    for (auto& v : h_x) v = randf(0.5f);
+
+    float *d_x = nullptr, *d_gu = nullptr, *d_act = nullptr, *d_ye = nullptr;
+    Q8Blk *d_xq8 = nullptr, *d_aq8 = nullptr;
+    int8_t *d_s512 = nullptr, *d_s2048 = nullptr;
+    int* d_idx = nullptr;
+    check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "b malloc x");
+    check_cu(cudaMalloc(&d_gu, static_cast<size_t>(max_P) * 2 * I * sizeof(float)), "b malloc gu");
+    check_cu(cudaMalloc(&d_act, static_cast<size_t>(max_P) * I * sizeof(float)), "b malloc act");
+    check_cu(cudaMalloc(&d_ye, static_cast<size_t>(max_P) * D * sizeof(float)), "b malloc ye");
+    check_cu(cudaMalloc(&d_xq8, static_cast<size_t>(max_N) * (D / 64) * sizeof(Q8Blk)), "b malloc xq8");
+    check_cu(cudaMalloc(&d_aq8, static_cast<size_t>(max_P) * (I / 64) * sizeof(Q8Blk)), "b malloc aq8");
+    check_cu(cudaMalloc(&d_s512, I), "b malloc s512");
+    check_cu(cudaMalloc(&d_s2048, D), "b malloc s2048");
+    check_cu(cudaMalloc(&d_idx, static_cast<size_t>(max_P) * sizeof(int)), "b malloc idx");
+    check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "b H2D x");
+    check_cu(cudaMemcpy(d_s512, h_s512.data(), I, cudaMemcpyHostToDevice), "b H2D s512");
+    check_cu(cudaMemcpy(d_s2048, h_s2048.data(), D, cudaMemcpyHostToDevice), "b H2D s2048");
+
+    // Prebuild rotating index buffers for N=1 decode so all 256 experts cycle cold from VRAM
+    const int n_sets = 32;
+    int* d_idx_sets = nullptr;
+    check_cu(cudaMalloc(&d_idx_sets, static_cast<size_t>(n_sets) * top_k * sizeof(int)), "b malloc idx sets");
+    std::vector<int> h_idx_sets(static_cast<size_t>(n_sets) * top_k);
+    for (int s = 0; s < n_sets; ++s) {
+        for (int k = 0; k < top_k; ++k) h_idx_sets[s * top_k + k] = (s * top_k + k) % E;
+    }
+    check_cu(cudaMemcpy(d_idx_sets, h_idx_sets.data(), h_idx_sets.size() * sizeof(int), cudaMemcpyHostToDevice), "b H2D idx sets");
+
+    // Prefill pseudo-realistic routing indices for N=32 and N=128
+    std::vector<int> h_idx_pf(max_P);
+    for (int t = 0; t < max_N; ++t) {
+        for (int k = 0; k < top_k; ++k) h_idx_pf[t * top_k + k] = (t * 17 + k * 29) % E;
+    }
+    check_cu(cudaMemcpy(d_idx, h_idx_pf.data(), h_idx_pf.size() * sizeof(int), cudaMemcpyHostToDevice), "b H2D idx pf");
+
+    GroupWork gw{};
+    if (!grouped_alloc(gw, max_P, E)) {
+        std::fprintf(stderr, "grouped_alloc failed\n");
+        return;
+    }
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+
+    struct CodecInfo { int code; const char* name; };
+    const CodecInfo codecs[] = {
+        {9,  "ODCE8_3B (old 3b)"},
+        {10, "ODCE8_2B (old 2b)"},
+        {11, "E8P12    (new 2b)"},
+        {12, "QTIP-2.5 (new 2.5b)"},
+        {13, "QTIP-3.0 (new 3b)"},
+    };
+
+    std::printf("%-21s | %4s | %8s | %9s | %9s | %9s | %9s | %9s\n",
+                "Codec", "B/sb", "GB/layer", "Dec1 FP32", "Dec1 Q8", "Dec1 BW", "PF32 ms", "PF128 ms");
+    std::printf("----------------------+------+----------+-----------+-----------+-----------+-----------+----------\n");
+
+    const int prev_pf_i8 = g_pf_i8_moe;
+    g_pf_i8_moe = 2;  // exact 2-slice WMMA
+
+    for (const auto& ci : codecs) {
+        const size_t sbb = static_cast<size_t>(sb_bytes(ci.code));
+        const size_t wgu_b = static_cast<size_t>(2 * I) * (D / 256) * sbb;
+        const size_t wdn_b = static_cast<size_t>(D) * (I / 256) * sbb;
+        const size_t slab_b = (static_cast<size_t>(sx_b) + wgu_b + wdn_b + 16383u) & ~size_t(16383u);
+        const size_t tot_b = static_cast<size_t>(E) * slab_b;
+
+        std::vector<uint8_t> h_sec4(tot_b, 0x55);
+        std::vector<strata::q4lite::ExpertDesc> h_desc(E);
+        for (int e = 0; e < E; ++e) {
+            const size_t off = static_cast<size_t>(e) * slab_b;
+            h_desc[e] = {off, ci.code, ci.code, static_cast<int>(sx_b + wgu_b), static_cast<int>(slab_b)};
+            uint8_t* p = h_sec4.data() + off + sx_b;
+            const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.02f);
+            for (size_t b = 0; b < (wgu_b + wdn_b) / sbb; ++b) {
+                std::memcpy(p + b * sbb, &dh, 2);
+                p[b * sbb + 2] = p[b * sbb + 3] = p[b * sbb + 4] = p[b * sbb + 5] = 200;
+            }
+        }
+        uint8_t* d_sec4 = nullptr;
+        strata::q4lite::ExpertDesc* d_desc = nullptr;
+        check_cu(cudaMalloc(&d_sec4, tot_b), "b malloc sec4");
+        check_cu(cudaMalloc(&d_desc, E * sizeof(strata::q4lite::ExpertDesc)), "b malloc desc");
+        check_cu(cudaMemcpy(d_sec4, h_sec4.data(), tot_b, cudaMemcpyHostToDevice), "b H2D sec4");
+        check_cu(cudaMemcpy(d_desc, h_desc.data(), E * sizeof(strata::q4lite::ExpertDesc), cudaMemcpyHostToDevice), "b H2D desc");
+
+        // 1) Decode N=1 FP32
+        for (int it = 0; it < 16; ++it) {
+            const int* di = d_idx_sets + (it % n_sets) * top_k;
+            moe_gu(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_x, false, d_gu, 0);
+            odce8_moe_act(d_gu, d_s512, d_act, false, 1, top_k, I, 0);
+            moe_dn(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_act, false, d_ye, 0);
+        }
+        cudaDeviceSynchronize();
+        cudaEventRecord(ev0, 0);
+        for (int it = 0; it < 128; ++it) {
+            const int* di = d_idx_sets + (it % n_sets) * top_k;
+            moe_gu(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_x, false, d_gu, 0);
+            odce8_moe_act(d_gu, d_s512, d_act, false, 1, top_k, I, 0);
+            moe_dn(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_act, false, d_ye, 0);
+        }
+        cudaEventRecord(ev1, 0);
+        cudaEventSynchronize(ev1);
+        check_cu(cudaGetLastError(), "bench dec fp32");
+        float ms_dec_f = 0.0f;
+        cudaEventElapsedTime(&ms_dec_f, ev0, ev1);
+        const float us_dec_f = (ms_dec_f * 1000.0f) / 128.0f;
+
+        // 2) Decode N=1 Q8 v_dot4
+        for (int it = 0; it < 16; ++it) {
+            const int* di = d_idx_sets + (it % n_sets) * top_k;
+            strata::q4lite::gpu::quant_q8(d_x, d_xq8, 1, D, false, 0);
+            strata::q4lite::gpu::moe_gu(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_xq8, true, d_gu, 0);
+            odce8_moe_act(d_gu, d_s512, d_aq8, true, 1, top_k, I, 0);
+            strata::q4lite::gpu::moe_dn(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_aq8, true, d_ye, 0);
+        }
+        cudaDeviceSynchronize();
+        cudaEventRecord(ev0, 0);
+        for (int it = 0; it < 128; ++it) {
+            const int* di = d_idx_sets + (it % n_sets) * top_k;
+            strata::q4lite::gpu::quant_q8(d_x, d_xq8, 1, D, false, 0);
+            strata::q4lite::gpu::moe_gu(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_xq8, true, d_gu, 0);
+            odce8_moe_act(d_gu, d_s512, d_aq8, true, 1, top_k, I, 0);
+            strata::q4lite::gpu::moe_dn(d_sec4, d_desc, 0, di, 1, top_k, E, D, I, d_aq8, true, d_ye, 0);
+        }
+        cudaEventRecord(ev1, 0);
+        cudaEventSynchronize(ev1);
+        check_cu(cudaGetLastError(), "bench dec q8");
+        float ms_dec_q8 = 0.0f;
+        cudaEventElapsedTime(&ms_dec_q8, ev0, ev1);
+        const float us_dec_q8 = (ms_dec_q8 * 1000.0f) / 128.0f;
+        const float eff_gbs = (static_cast<float>(top_k) * static_cast<float>(wgu_b + wdn_b)) / (us_dec_q8 * 1e3f);
+
+        // 3) Prefill N=32 & N=128 (RDNA4 int8 WMMA)
+        const unsigned mask = (1u << ci.code);
+        float ms_pf32 = 0.0f, ms_pf128 = 0.0f;
+        for (int N : {32, 128}) {
+            const int P = N * top_k;
+            bool pf_ok = true;
+            for (int it = 0; it < 4; ++it) {
+                grouped_tc_route(gw, d_idx, P, 0);
+                const bool ok_gu = grouped_tc_gu(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_x, d_gu, 0, mask, 0);
+                odce8_moe_act(d_gu, d_s512, d_act, false, N, top_k, I, 0);
+                const bool ok_dn = grouped_tc_dn(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_act, d_ye, 0, mask, 0);
+                if (!ok_gu || !ok_dn) pf_ok = false;
+            }
+            if (!pf_ok) {
+                std::fprintf(stderr, "WARN: grouped_tc_gu/dn returned false for %s N=%d\n", ci.name, N);
+            }
+            cudaDeviceSynchronize();
+            cudaEventRecord(ev0, 0);
+            for (int it = 0; it < 20; ++it) {
+                grouped_tc_route(gw, d_idx, P, 0);
+                const bool ok_gu = grouped_tc_gu(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_x, d_gu, 0, mask, 0);
+                odce8_moe_act(d_gu, d_s512, d_act, false, N, top_k, I, 0);
+                const bool ok_dn = grouped_tc_dn(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_act, d_ye, 0, mask, 0);
+                if (!ok_gu || !ok_dn) pf_ok = false;
+            }
+            cudaEventRecord(ev1, 0);
+            cudaEventSynchronize(ev1);
+            check_cu(cudaGetLastError(), "bench prefill wmma");
+            if (!pf_ok) {
+                std::fprintf(stderr, "WARN: grouped_tc_gu/dn returned false in timed loop for %s N=%d\n", ci.name, N);
+            }
+            float tot_ms = 0.0f;
+            cudaEventElapsedTime(&tot_ms, ev0, ev1);
+            if (N == 32) ms_pf32 = tot_ms / 20.0f;
+            else ms_pf128 = tot_ms / 20.0f;
+        }
+
+        std::printf("%-21s | %4zu | %8.3f | %6.1f us | %6.1f us | %5.0f GBs | %6.3f ms | %6.3f ms\n",
+                    ci.name, sbb, (48.0 * tot_b) / 1e9, us_dec_f, us_dec_q8, eff_gbs, ms_pf32, ms_pf128);
+        cudaFree(d_sec4);
+        cudaFree(d_desc);
+    }
+
+    g_pf_i8_moe = prev_pf_i8;
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    grouped_free(gw);
+    cudaFree(d_x); cudaFree(d_gu); cudaFree(d_act); cudaFree(d_ye);
+    cudaFree(d_xq8); cudaFree(d_aq8); cudaFree(d_s512); cudaFree(d_s2048);
+    cudaFree(d_idx); cudaFree(d_idx_sets);
+}
+
 }  // namespace
 
 int main() {
@@ -759,6 +956,10 @@ int main() {
     ok = ok && test_s8k_to_s6k_roundtrip();
     ok = ok && test_cpu_vs_gpu_parity(9, "ODCE8_3B");
     ok = ok && test_cpu_vs_gpu_parity(10, "ODCE8_2B");
+    ok = ok && test_cpu_vs_gpu_parity(11, "E8P12");
+    ok = ok && test_cpu_vs_gpu_parity(12, "QTIP-2.5");
+    ok = ok && test_cpu_vs_gpu_parity(13, "QTIP-3.0");
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
+    if (ok) bench_tier2_moe_speed();
     return ok ? 0 : 1;
 }

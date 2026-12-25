@@ -27,6 +27,9 @@ inline int sk_bytes(int code) {
         case 8: return 262;  // S8_K
         case 9: return 102;  // ODCE8_3B (E8/8E8 3-bit Voronoi lattice, 6 B hdr + 32 x 3 B)
         case 10: return 70;  // ODCE8_2B (E8/4E8 2-bit Voronoi lattice, 6 B hdr + 32 x 2 B)
+        case 11: return 70;  // E8P12 (QuIP# 2-bit E8 lattice, 6 B hdr + 32 x 2 B)
+        case 12: return 86;  // QTIP-2.5 (TCQ K=5 2.5-bit, 6 B hdr + 80 B)
+        case 13: return 102; // QTIP-3.0 (TCQ K=6 3.0-bit, 6 B hdr + 96 B)
         default: return 0;
     }
 }

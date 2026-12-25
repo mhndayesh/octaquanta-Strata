@@ -100,6 +100,9 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
     case 8: f(std::integral_constant<int, 8>()); break;
     case 9: f(std::integral_constant<int, 9>()); break;
     case 10: f(std::integral_constant<int, 10>()); break;
+    case 11: f(std::integral_constant<int, 11>()); break;
+    case 12: f(std::integral_constant<int, 12>()); break;
+    case 13: f(std::integral_constant<int, 13>()); break;
     default: break;
     }
 }
@@ -115,6 +118,9 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
 // launched only when STRATA_Q4_CONST_LUT (or STRATA_Q4_ARCH=1) asks for a constant table (lut_mode() != 0, the host side picks the instance).
 __constant__ uint32_t c_e8p_tab[512];
 __constant__ uint32_t c_trit_tab[512];
+__constant__ uint32_t c_e8p12_tab[512];
+__constant__ uint8_t  c_e8p12_par[256];
+__constant__ int8_t   c_qtip_lut[256];
 __device__ uint32_t g_trit_tab[512];
 __constant__ int c_use_const_lut;
 
@@ -241,6 +247,29 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
             const uint8_t* p2 = blk + 6 + 2 * lane;
             odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
         }
+    } else if constexpr (C == 11) {
+        const uint32_t v = ld16(blk + 6 + 2 * lane);
+        const uint32_t idx = v & 0xFFu, flags = v >> 8;
+        const uint32_t sg7 = flags & 0x7Fu;
+        const uint32_t bit7 = (static_cast<uint32_t>(__popc(sg7)) ^ static_cast<uint32_t>(c_e8p12_par[idx])) & 1u;
+        const uint32_t sg = sg7 | (bit7 << 7);
+        const uint32_t m0 = c_e8p12_tab[idx * 2] << 1;
+        const uint32_t m1 = c_e8p12_tab[idx * 2 + 1] << 1;
+        const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t q0 = swar_sub4(m0 ^ n0, n0);
+        const uint32_t q1 = swar_sub4(m1 ^ n1, n1);
+        if (flags & 0x80u) {
+            w0 = q0 - 0x01010101u;
+            w1 = q1 - 0x01010101u;
+        } else {
+            w0 = q0 + 0x01010101u;
+            w1 = q1 + 0x01010101u;
+        }
+    } else if constexpr (C == 12) {
+        qtip_decode_lane_i8(5, blk + 6, lane, c_qtip_lut, w0, w1);
+    } else if constexpr (C == 13) {
+        qtip_decode_lane_i8(6, blk + 6, lane, c_qtip_lut, w0, w1);
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -1455,6 +1484,13 @@ bool moe_init(int device) {
         ok = g_e8p_dev[dev & 63] != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
+    if (ok) {
+        uint8_t cb12[2048], par12[256];
+        build_e8p12_codebook(cb12, par12);
+        ok = cudaMemcpyToSymbol(c_e8p12_tab, cb12, 2048) == cudaSuccess &&
+             cudaMemcpyToSymbol(c_e8p12_par, par12, 256) == cudaSuccess &&
+             cudaMemcpyToSymbol(c_qtip_lut, kQtipGaussLutI8, 256) == cudaSuccess;
+    }
     if (ok) (void)odce8_lut_ensure(dev);
     if (ok && arch::monomoe_on(dev)) monomoe_swapab_init(dev);
     if (device >= 0 && device != cur) cudaSetDevice(cur);
@@ -2088,7 +2124,7 @@ bool grouped_tc_available(int device) {
     return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device < 0 ? 0 : device) == cudaSuccess && maj >= 7;
 #endif
 }
-bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 10); }
+bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 13); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
 namespace {

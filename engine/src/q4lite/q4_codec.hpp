@@ -29,15 +29,16 @@
 namespace strata::q4lite {
 
 constexpr int kCodeS15 = 1, kCodeS2K = 2, kCodeS3K = 3, kCodeS4K = 4, kCodeS5K = 5, kCodeS6K = 6, kCodeE8P = 7, kCodeS8K = 8, kCodeOdce8_3B = 9, kCodeOdce8_2B = 10;
+constexpr int kCodeE8P12 = 11, kCodeQtip25 = 12, kCodeQtip30 = 13;
 constexpr int kSbWeights = 256;
 
 Q4_HD constexpr int sb_bytes(int code) {
-    return code == 1 ? 58 : code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 : code == 8 ? 262 : code == 9 ? 102 : code == 10 ? 70 : 0;
+    return code == 1 ? 58 : code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 : code == 8 ? 262 : code == 9 ? 102 : code == 10 ? 70 : code == 11 ? 70 : code == 12 ? 86 : code == 13 ? 102 : 0;
 }
 Q4_HD constexpr bool code_supported(int code) { return sb_bytes(code) != 0; }
-// q = byte - half for the unsigned-bit codes 2..6; codes 1, 7, 8, 9, 10 carry signed integers directly
+// q = byte - half for the unsigned-bit codes 2..6; codes 1, 7, 8, 9, 10, 11, 12, 13 carry signed integers directly
 Q4_HD constexpr float sk_half(int code) { return code == 2 ? 1.5f : code == 3 ? 3.5f : code == 4 ? 7.5f : code == 5 ? 15.5f : code == 6 ? 31.5f : 0.0f; }
-Q4_HD constexpr bool code_signed(int code) { return code == 1 || code == 7 || code == 8 || code == 9 || code == 10; }
+Q4_HD constexpr bool code_signed(int code) { return code == 1 || code == 7 || code == 8 || code == 9 || code == 10 || code == 11 || code == 12 || code == 13; }
 
 constexpr float kNorm128 = 0.08838834764831845f;
 
@@ -374,6 +375,135 @@ inline void reencode_s8k_to_s6k(const uint8_t* src, uint8_t* dst, size_t n_sb) {
                                          (((q_out[4 * i + 3] >> 4) & 3u) << 6));
         }
     }
+}
+
+// ============================================================================
+// Exact QuIP# E8P12 (code 11, 70 B/sb, 2 KiB LUT, 65,536/65,536 unique pts)
+// & QTIP TCQ (code 12 = 2.5 bpw 86 B/sb, code 13 = 3.0 bpw 102 B/sb, 256 B LUT)
+// ============================================================================
+inline constexpr int8_t kQtipGaussLutI8[256] = {
+    -127, -111, -103,  -97,  -93,  -89,  -86,  -83,  -81,  -79,  -77,  -75,  -73,  -71,  -70,  -68,
+     -67,  -65,  -64,  -63,  -62,  -61,  -60,  -59,  -57,  -57,  -56,  -55,  -54,  -53,  -52,  -51,
+     -50,  -49,  -49,  -48,  -47,  -46,  -46,  -45,  -44,  -43,  -43,  -42,  -41,  -41,  -40,  -39,
+     -39,  -38,  -37,  -37,  -36,  -36,  -35,  -34,  -34,  -33,  -33,  -32,  -32,  -31,  -31,  -30,
+     -29,  -29,  -28,  -28,  -27,  -27,  -26,  -26,  -25,  -25,  -24,  -24,  -23,  -23,  -22,  -22,
+     -21,  -21,  -20,  -20,  -19,  -19,  -18,  -18,  -17,  -17,  -17,  -16,  -16,  -15,  -15,  -14,
+     -14,  -13,  -13,  -12,  -12,  -12,  -11,  -11,  -10,  -10,   -9,   -9,   -8,   -8,   -8,   -7,
+      -7,   -6,   -6,   -5,   -5,   -5,   -4,   -4,   -3,   -3,   -2,   -2,   -2,   -1,   -1,    0,
+       0,    1,    1,    2,    2,    2,    3,    3,    4,    4,    5,    5,    5,    6,    6,    7,
+       7,    8,    8,    8,    9,    9,   10,   10,   11,   11,   12,   12,   12,   13,   13,   14,
+      14,   15,   15,   16,   16,   17,   17,   17,   18,   18,   19,   19,   20,   20,   21,   21,
+      22,   22,   23,   23,   24,   24,   25,   25,   26,   26,   27,   27,   28,   28,   29,   29,
+      30,   31,   31,   32,   32,   33,   33,   34,   34,   35,   36,   36,   37,   37,   38,   39,
+      39,   40,   41,   41,   42,   43,   43,   44,   45,   46,   46,   47,   48,   49,   49,   50,
+      51,   52,   53,   54,   55,   56,   57,   57,   59,   60,   61,   62,   63,   64,   65,   67,
+      68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
+};
+
+inline void build_e8p12_codebook(uint8_t out_cb[2048], uint8_t out_par[256]) {
+    struct Cand { int n2; uint8_t v[8]; };
+    Cand cands[1024];
+    int cnt = 0;
+    const uint8_t vals[4] = {1, 3, 5, 7};
+    for (int i0 = 0; i0 < 4; ++i0) {
+        int s0 = vals[i0] * vals[i0]; if (s0 > 48) break;
+        for (int i1 = 0; i1 < 4; ++i1) {
+            int s1 = s0 + vals[i1] * vals[i1]; if (s1 > 48) break;
+            for (int i2 = 0; i2 < 4; ++i2) {
+                int s2 = s1 + vals[i2] * vals[i2]; if (s2 > 48) break;
+                for (int i3 = 0; i3 < 4; ++i3) {
+                    int s3 = s2 + vals[i3] * vals[i3]; if (s3 > 48) break;
+                    for (int i4 = 0; i4 < 4; ++i4) {
+                        int s4 = s3 + vals[i4] * vals[i4]; if (s4 > 48) break;
+                        for (int i5 = 0; i5 < 4; ++i5) {
+                            int s5 = s4 + vals[i5] * vals[i5]; if (s5 > 48) break;
+                            for (int i6 = 0; i6 < 4; ++i6) {
+                                int s6 = s5 + vals[i6] * vals[i6]; if (s6 > 48) break;
+                                for (int i7 = 0; i7 < 4; ++i7) {
+                                    int s7 = s6 + vals[i7] * vals[i7];
+                                    if (s7 <= 48 && cnt < 1024) {
+                                        Cand& c = cands[cnt++];
+                                        c.n2 = s7;
+                                        c.v[0] = vals[i0]; c.v[1] = vals[i1]; c.v[2] = vals[i2]; c.v[3] = vals[i3];
+                                        c.v[4] = vals[i4]; c.v[5] = vals[i5]; c.v[6] = vals[i6]; c.v[7] = vals[i7];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::sort(cands, cands + cnt, [](const Cand& a, const Cand& b) {
+        if (a.n2 != b.n2) return a.n2 < b.n2;
+        for (int j = 0; j < 8; ++j) if (a.v[j] != b.v[j]) return a.v[j] < b.v[j];
+        return false;
+    });
+    for (int i = 0; i < 256; ++i) {
+        uint8_t p = 0;
+        for (int j = 0; j < 8; ++j) {
+            out_cb[i * 8 + j] = cands[i].v[j];
+            p ^= static_cast<uint8_t>((cands[i].v[j] >> 1) & 1u);
+        }
+        out_par[i] = p;
+    }
+}
+
+Q4_HD inline uint32_t qtip_hash_u(uint32_t u) {
+    uint32_t h = u * 0x9E3779B1u;
+    h ^= (h >> 16);
+    h *= 0x85EBCA6Bu;
+    h ^= (h >> 13);
+    return h;
+}
+
+Q4_HD inline uint32_t qtip_get_edge_k5(const uint8_t* pl, int t) {
+    if (t < 0) return 0u;
+    const int g = t >> 3;
+    const int r = t & 7;
+    const int o = g * 5;
+    const uint64_t v =
+        static_cast<uint64_t>(pl[o + 0]) |
+        (static_cast<uint64_t>(pl[o + 1]) << 8) |
+        (static_cast<uint64_t>(pl[o + 2]) << 16) |
+        (static_cast<uint64_t>(pl[o + 3]) << 24) |
+        (static_cast<uint64_t>(pl[o + 4]) << 32);
+    return static_cast<uint32_t>((v >> (5 * r)) & 0x1FULL);
+}
+
+Q4_HD inline uint32_t qtip_get_edge_k6(const uint8_t* pl, int t) {
+    if (t < 0) return 0u;
+    const int g = t >> 2;
+    const int r = t & 3;
+    const int o = g * 3;
+    const uint32_t v =
+        static_cast<uint32_t>(pl[o + 0]) |
+        (static_cast<uint32_t>(pl[o + 1]) << 8) |
+        (static_cast<uint32_t>(pl[o + 2]) << 16);
+    return (v >> (6 * r)) & 0x3Fu;
+}
+
+Q4_HD inline void qtip_decode_lane_i8(int K, const uint8_t* pl, int lane, const int8_t* lut, uint32_t& w0, uint32_t& w1) {
+    const int t0 = lane * 4;
+    uint32_t e[6];
+    if (K == 5) {
+        for (int i = 0; i < 6; ++i) e[i] = qtip_get_edge_k5(pl, t0 + i - 2);
+    } else {
+        for (int i = 0; i < 6; ++i) e[i] = qtip_get_edge_k6(pl, t0 + i - 2);
+    }
+    uint32_t lo = 0u, hi = 0u;
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
+        const uint32_t u = (prev_s << K) | e[s + 2];
+        const uint32_t h = qtip_hash_u(u);
+        const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(lut[h & 0xFFu]));
+        const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(lut[(h >> 8) & 0xFFu]));
+        if (s < 2) lo |= (b0 << (16 * s)) | (b1 << (16 * s + 8));
+        else       hi |= (b0 << (16 * (s - 2))) | (b1 << (16 * (s - 2) + 8));
+    }
+    w0 = lo;
+    w1 = hi;
 }
 
 }  // namespace strata::q4lite

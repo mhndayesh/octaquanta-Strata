@@ -236,6 +236,37 @@ inline void unpack_sb_to_floats(const uint8_t* pl, const Rdna23Tables& tab, cons
             dst[l] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
         }
         unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
+    } else if constexpr (C == 11) {
+        static uint8_t s_cb12[2048];
+        static uint8_t s_par12[256];
+        static bool s_init12 = false;
+        if (!s_init12) { build_e8p12_codebook(s_cb12, s_par12); s_init12 = true; }
+        alignas(64) uint8_t tmp[256];
+        for (int l = 0; l < 32; ++l) {
+            const int idx = pl[2 * l];
+            const uint8_t flags = pl[2 * l + 1];
+            const uint32_t sg7 = flags & 0x7Fu;
+            uint32_t pc = 0;
+            for (int b = 0; b < 7; ++b) pc += (sg7 >> b) & 1u;
+            const uint32_t bit7 = (pc ^ static_cast<uint32_t>(s_par12[idx])) & 1u;
+            const uint32_t sg = sg7 | (bit7 << 7);
+            const int shift = (flags & 0x80u) ? -1 : 1;
+            for (int j = 0; j < 8; ++j) {
+                const int m2 = 2 * static_cast<int>(s_cb12[idx * 8 + j]);
+                tmp[8 * l + j] = static_cast<uint8_t>(static_cast<int8_t>((((sg >> j) & 1u) ? -m2 : m2) + shift));
+            }
+        }
+        unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
+    } else if constexpr (C == 12 || C == 13) {
+        constexpr int K = (C == 12) ? 5 : 6;
+        alignas(64) uint8_t tmp[256];
+        uint64_t* dst = reinterpret_cast<uint64_t*>(tmp);
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            qtip_decode_lane_i8(K, pl, l, kQtipGaussLutI8, w0, w1);
+            dst[l] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+        }
+        unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
     }
 }
 
@@ -306,6 +337,9 @@ void dot_rows_chunk(int code, const uint8_t* wbase, int r0, int r1, int nsb, con
     case 8: dot_rows_chunk_code<8>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     case 9: dot_rows_chunk_code<9>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     case 10: dot_rows_chunk_code<10>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
+    case 11: dot_rows_chunk_code<11>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
+    case 12: dot_rows_chunk_code<12>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
+    case 13: dot_rows_chunk_code<13>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     default: break;
     }
 }

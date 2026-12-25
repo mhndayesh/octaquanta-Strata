@@ -140,6 +140,40 @@ static void unpack_sb_transposed(int code, const uint8_t* pl, const Rdna23Tables
             }
         }
         break;
+    case 11: {
+        static uint8_t s_cb12[2048];
+        static uint8_t s_par12[256];
+        static bool s_init12 = false;
+        if (!s_init12) { build_e8p12_codebook(s_cb12, s_par12); s_init12 = true; }
+        for (int l = 0; l < 32; ++l) {
+            const int idx = pl[2 * l];
+            const uint8_t flags = pl[2 * l + 1];
+            const uint32_t sg7 = flags & 0x7Fu;
+            uint32_t pc = 0;
+            for (int b = 0; b < 7; ++b) pc += (sg7 >> b) & 1u;
+            const uint32_t bit7 = (pc ^ static_cast<uint32_t>(s_par12[idx])) & 1u;
+            const uint32_t sg = sg7 | (bit7 << 7);
+            const int shift = (flags & 0x80u) ? -1 : 1;
+            for (int j = 0; j < 8; ++j) {
+                const int m2 = 2 * static_cast<int>(s_cb12[idx * 8 + j]);
+                qt[j][l] = (((sg >> j) & 1u) ? -m2 : m2) + shift;
+            }
+        }
+        break;
+    }
+    case 12:
+    case 13: {
+        const int K = (code == 12) ? 5 : 6;
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            qtip_decode_lane_i8(K, pl, l, kQtipGaussLutI8, w0, w1);
+            for (int j = 0; j < 4; ++j) {
+                qt[j][l] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                qt[4 + j][l] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+            }
+        }
+        break;
+    }
     default:
         for (int j = 0; j < 8; ++j)
             for (int l = 0; l < 32; ++l) qt[j][l] = 0;
