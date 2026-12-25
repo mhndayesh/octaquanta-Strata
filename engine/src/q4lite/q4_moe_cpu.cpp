@@ -128,6 +128,26 @@ void sb_decode_raw(int code, const uint8_t* blk, int32_t q[256], float eff[4], c
     case 8:
         for (int i = 0; i < 256; ++i) q[i] = static_cast<int8_t>(pl[i]);
         break;
+    case 9:
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_3bytes_i8(pl[3 * l], pl[3 * l + 1], pl[3 * l + 2], w0, w1);
+            for (int j = 0; j < 4; ++j) {
+                q[8 * l + j] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                q[8 * l + 4 + j] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+            }
+        }
+        break;
+    case 10:
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_2bytes_i8(pl[2 * l], pl[2 * l + 1], w0, w1);
+            for (int j = 0; j < 4; ++j) {
+                q[8 * l + j] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                q[8 * l + 4 + j] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+            }
+        }
+        break;
     default:
         for (int i = 0; i < 256; ++i) q[i] = 0;
         break;

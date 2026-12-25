@@ -62,6 +62,7 @@ struct Manifest {
     std::unordered_map<std::string, TensorInfo> sec2;    // Section 2 (section2_preknowing)
     std::string tier, model_name, geometry, format, shard_role;
     std::string chat_template, tokenizer_json;
+    bool odce8_rht = false;                              // ODCE8: experts use RHT-2048/512 + codes 9/10
     int n_moe = 0, n_experts_per_layer = 0;
     std::vector<int> hot_expert_ids;                     // MTP sidecar
 
@@ -153,6 +154,7 @@ inline bool parse_manifest(const std::string& text, Manifest& m, std::string& er
         m.geometry = detail::gets(man, "geometry");
         m.format = detail::gets(man, "format");
         m.shard_role = detail::gets(man, "shard_role");
+        if (const json::JVal* o = man.get("odce8_rht")) m.odce8_rht = (o->t == json::JVal::Bool && o->b);
         m.n_moe = m.shard_role.rfind("mtp", 0) == 0 ? 1 : m.cfg.n_layers;   // the MTP sidecar holds the experts of its one layer
         m.n_experts_per_layer = detail::geti(man, "num_experts", m.cfg.n_exp);
         if (const json::JVal* h = man.get("hot_expert_ids")) for (const auto& v : h->a) m.hot_expert_ids.push_back((int)v.i());

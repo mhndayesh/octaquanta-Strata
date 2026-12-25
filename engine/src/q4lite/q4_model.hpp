@@ -152,6 +152,9 @@ public:
     bool load(const Q4File& f, const LoadOptions& opt, std::string& err);
     // After load() with load_experts = false: the routed experts, hottest first into a VRAM pool, the rest into pinned host memory (all in VRAM when the budget allows)
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
+    bool odce8_rht = false;
+    const int8_t* d_rht_signs_2048 = nullptr;
+    const int8_t* d_rht_signs_512 = nullptr;
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
     ExpertTracker* tracker = nullptr;      // set by the elastic tier when the usage tracking is on

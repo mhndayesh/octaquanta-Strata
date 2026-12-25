@@ -35,7 +35,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
     static const int use_dx = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;   // 0: the LDS tile instead of the register-direct kernel
     if (use_dx) {
         const GroupWork& wd = *a.w;
-        const int c_off = DN ? 9 : 0;
+        const int c_off = DN ? 11 : 0;
         if (wd.use_code_lists && wd.code_tile_e && wd.code_ntiles) {
             const int h_cnt = wd.h_code_ntiles[c_off + C];
             const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
@@ -124,6 +124,8 @@ void tc8_codes(const TcArgs& a, int min_nt = 0) {
     if (a.mask & (1u << 6)) tc8_run<DN, NS, TN, 6>(a, min_nt);
     if (a.mask & (1u << 7)) tc8_run<DN, NS, TN, 7>(a, min_nt);
     if (a.mask & (1u << 8)) tc8_run<DN, NS, TN, 8>(a, min_nt);
+    if (a.mask & (1u << 9)) tc8_run<DN, NS, TN, 9>(a, min_nt);
+    if (a.mask & (1u << 10)) tc8_run<DN, NS, TN, 10>(a, min_nt);
 }
 template <bool DN, int NS>
 void tc8_tn(const TcArgs& a) {

@@ -188,6 +188,20 @@ struct LoaderImpl {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
         const std::string lm = "model.language_model.";
+        if (f.man().odce8_rht) {
+            const TensorInfo* s2048 = find("odce8.rht_signs.2048");
+            const TensorInfo* s512 = find("odce8.rht_signs.512");
+            if (!s2048 || !s512 || s2048->bytes != 2048 || s512->bytes != 512) {
+                err = "odce8_rht manifest requires odce8.rht_signs.2048 (2048 B) and odce8.rht_signs.512 (512 B)";
+                return false;
+            }
+            const size_t a2048 = slot(2048);
+            const size_t a512 = slot(512);
+            if (!upload_raw(*s2048, 1, a2048) || !upload_raw(*s512, 1, a512)) return false;
+            m.d_rht_signs_2048 = reinterpret_cast<const int8_t*>(dev(a2048));
+            m.d_rht_signs_512 = reinterpret_cast<const int8_t*>(dev(a512));
+            m.trunk_bytes += 2048 + 512;
+        }
         if (!mat("lm_head.weight", c.V, D, m.head)) return false;
         if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
@@ -278,6 +292,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
+    odce8_rht = f.man().odce8_rht;
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);

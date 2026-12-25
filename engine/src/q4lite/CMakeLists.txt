@@ -254,6 +254,15 @@ if(NOT Q4LITE_HIP)
 endif()
 add_test(NAME q4_specmoeoff_test COMMAND q4_specmoeoff_test)
 
+# Tiny (<10 MB VRAM) GPU parity self-test for ODCE8 codes 9/10 and RHT kernels
+add_executable(q4_odce8_gpu_test ${engine_root}/tests/q4lite/q4_odce8_gpu_test.cpp)
+target_include_directories(q4_odce8_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_odce8_gpu_test PRIVATE q4lite_gpu)
+if(NOT Q4LITE_HIP)
+  set_target_properties(q4_odce8_gpu_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()
+add_test(NAME q4_odce8_gpu_test COMMAND q4_odce8_gpu_test)
+
 if(NOT Q4LITE_HIP)
   add_executable(test_monomoe_swapab ${engine_root}/tests/q4lite/test_monomoe_swapab.cu)
   target_link_libraries(test_monomoe_swapab PRIVATE q4lite_gpu)

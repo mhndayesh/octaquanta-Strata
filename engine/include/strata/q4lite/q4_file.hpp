@@ -25,6 +25,8 @@ inline int sk_bytes(int code) {
         case 6: return 198;  // S6_K
         case 7: return 70;   // S2_E8P (E8 lattice codebook)
         case 8: return 262;  // S8_K
+        case 9: return 102;  // ODCE8_3B (E8/8E8 3-bit Voronoi lattice, 6 B hdr + 32 x 3 B)
+        case 10: return 70;  // ODCE8_2B (E8/4E8 2-bit Voronoi lattice, 6 B hdr + 32 x 2 B)
         default: return 0;
     }
 }
