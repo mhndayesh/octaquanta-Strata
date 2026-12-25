@@ -535,4 +535,174 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
     }
 }
 
+namespace {
+
+// Convert wire S8_K rows (262 B / 256 weights) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: __half [rows][K/64]).
+// Safe for unaligned 262-byte S8_K stride: reads D via 2 bytes and weights via byte loads.
+__global__ void __launch_bounds__(128) k_s8_to_q4g64(const uint8_t* __restrict__ src_s8k, int rows, int nsb, uint32_t* __restrict__ q4_out, __half* __restrict__ sc_out) {
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4u + static_cast<size_t>(threadIdx.x >> 5);
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
+    if (sb_idx >= total_sb) return;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(sb_idx / static_cast<size_t>(nsb));
+    const int sb = static_cast<int>(sb_idx % static_cast<size_t>(nsb));
+    const uint8_t* blk = src_s8k + sb_idx * 262u;
+    const int g = lane >> 3;
+    const int idx0 = g * 64 + (lane & 7) * 8;
+    const uint16_t dh = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    const float eff_s8 = __half2float(__ushort_as_half(dh)) * (static_cast<float>(blk[2 + g]) * (1.0f / 255.0f));
+    int v[8];
+    int am = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int val = static_cast<int>(static_cast<int8_t>(blk[6 + idx0 + j]));
+        v[j] = val;
+        const int av = val < 0 ? -val : val;
+        if (av > am) am = av;
+    }
+#pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+    const float inv = am > 0 ? 7.0f / static_cast<float>(am) : 0.0f;
+    uint32_t pack = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int qa = max(-7, min(7, __float2int_rn(static_cast<float>(v[j]) * inv)));
+        const int qb = max(-7, min(7, __float2int_rn(static_cast<float>(v[4 + j]) * inv)));
+        pack |= (static_cast<uint32_t>(qa + 8) | (static_cast<uint32_t>(qb + 8) << 4)) << (8 * j);
+    }
+    q4_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 32u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(lane)] = pack;
+    if ((lane & 7) == 0) {
+        sc_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 4u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(g)] =
+            __float2half(eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f)));
+    }
+}
+
+// Aligned Q4_G64 GEMV with in-register 64-group Q8 activation quantization + __dp4a (RB = 4 rows/warp).
+template <int WPR, int NT>
+__global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restrict__ q4, const __half* __restrict__ sc, int rows, int K,
+                                                        const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RB = 4, RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_blk = warp / WPR, part = warp % WPR;
+    const int row0 = (blockIdx.x * RPB + row_in_blk) * RB;
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (row0 < rows) {
+#pragma unroll 2
+        for (int sb = part; sb < nsb; sb += WPR) {
+            uint32_t pk[RB];
+            float eff[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const int rr = min(row0 + r, rows - 1);
+                eff[r] = __half2float(sc[static_cast<size_t>(rr) * static_cast<size_t>(K >> 6) + static_cast<size_t>(sb * 4 + g)]);
+                pk[r] = q4[static_cast<size_t>(rr) * static_cast<size_t>(K >> 3) + static_cast<size_t>(sb * 32 + lane)];
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float am = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(xs[j]));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+                const float dx = am * (1.0f / 127.0f);
+                const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+                uint32_t xq0 = 0u, xq1 = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    xq0 |= (static_cast<uint32_t>(static_cast<int>(rintf(xs[j] * inv))) & 0xFFu) << (8 * j);
+                    xq1 |= (static_cast<uint32_t>(static_cast<int>(rintf(xs[4 + j] * inv))) & 0xFFu) << (8 * j);
+                }
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    const uint32_t w0 = ((pk[r] & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    const uint32_t w1 = (((pk[r] >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    int isum = s8_dp4a(static_cast<int>(w0), static_cast<int>(xq0), 0);
+                    isum = s8_dp4a(static_cast<int>(w1), static_cast<int>(xq1), isum);
+                    acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+    if constexpr (WPR == 1) {
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+    } else {
+        __shared__ float ps[4][RB][NT];
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (lane == 0) ps[warp][r][t] = acc[r][t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row0 < rows) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (NT > 4 && t >= nv) break;
+                        float v = ps[warp][r][t];
+#pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += ps[warp + p][r][t];
+                        out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
+                    }
+        }
+    }
+}
+
+template <int NT>
+void launch_q4g64(const uint32_t* q4, const __half* sc, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_q4g64_dp4a_rb4<4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q4, sc, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_q4g64_dp4a_rb4<2, NT><<<(rows + 7) / 8, 128, 0, s>>>(q4, sc, rows, K, x, out, out_stride, nv);
+    else k_q4g64_dp4a_rb4<1, NT><<<(rows + 15) / 16, 128, 0, s>>>(q4, sc, rows, K, x, out, out_stride, nv);
+}
+
+}  // namespace
+
+void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s) {
+    if (!src_s8k || !q4_out || !sc_fp16_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
+    const int nsb = K >> 8;
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
+    k_s8_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(src_s8k, rows, nsb, q4_out, reinterpret_cast<__half*>(sc_fp16_out));
+}
+
+void gemv_q4g64(const uint32_t* q4, const void* sc_fp16, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (!q4 || !sc_fp16 || !x || !out || rows <= 0 || K <= 0 || N <= 0 || (K & 255) != 0) return;
+    const __half* sc = reinterpret_cast<const __half*>(sc_fp16);
+    for (int t0 = 0; t0 < N; t0 += 16) {
+        const int nb = (N - t0) < 16 ? (N - t0) : 16;
+        const float* xb = x + static_cast<size_t>(t0) * K;
+        float* ob = out + static_cast<size_t>(t0) * out_stride;
+        if (nb == 1) launch_q4g64<1>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 2) launch_q4g64<2>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 3) launch_q4g64<3>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 4) launch_q4g64<4>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb <= 8) launch_q4g64<8>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb <= 12) launch_q4g64<12>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+        else launch_q4g64<16>(q4, sc, rows, K, xb, ob, out_stride, nb, s);
+    }
+}
+
 }  // namespace strata::q4lite::gpu

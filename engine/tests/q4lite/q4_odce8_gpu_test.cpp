@@ -1,5 +1,6 @@
 // q4_odce8_gpu_test.cpp - Tiny (<10 MB VRAM) GPU parity self-test for ODCE8 codes 9/10 and RHT kernels.
 #include "q4_codec.hpp"
+#include "q4_gemv.hpp"
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_prefill.hpp"
@@ -949,6 +950,76 @@ static bool bench_tier2_moe_speed() {
     return bench_ok;
 }
 
+static bool test_tiered_q4g64() {
+    const int rows = 64, K = 2048, nsb = K / 256, ngr = K / 64, out_stride = 96, off = 16;
+    std::vector<uint8_t> h_s8(static_cast<size_t>(rows) * nsb * 262u, 0);
+    std::vector<float> h_w(static_cast<size_t>(rows) * K, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            uint8_t* blk = h_s8.data() + (static_cast<size_t>(r) * nsb + sb) * 262u;
+            const __half dh = __float2half(0.02f + 0.005f * (r & 3));
+            const float df = __half2float(dh);
+            std::memcpy(blk, &dh, 2);
+            for (int g = 0; g < 4; ++g) {
+                const uint8_t u = static_cast<uint8_t>(128 + ((r * 17 + sb * 13 + g * 29) & 127));
+                blk[2 + g] = u;
+                const float eff = df * (static_cast<float>(u) / 255.0f);
+                for (int i = 0; i < 64; ++i) {
+                    const int8_t q = static_cast<int8_t>(static_cast<int>(xorshift32() % 201u) - 100);
+                    blk[6 + g * 64 + i] = static_cast<uint8_t>(q);
+                    h_w[static_cast<size_t>(r) * K + sb * 256 + g * 64 + i] = static_cast<float>(q) * eff;
+                }
+            }
+        }
+    }
+    const int N_max = 3;
+    std::vector<float> h_x(static_cast<size_t>(N_max) * K);
+    for (auto& v : h_x) v = randf(1.0f);
+
+    uint8_t* d_s8 = nullptr;
+    uint32_t* d_q4 = nullptr;
+    __half* d_sc = nullptr;
+    float *d_x = nullptr, *d_out = nullptr;
+    check_cu(cudaMalloc(&d_s8, h_s8.size()), "malloc s8");
+    check_cu(cudaMalloc(&d_q4, static_cast<size_t>(rows) * (K / 8) * sizeof(uint32_t)), "malloc q4");
+    check_cu(cudaMalloc(&d_sc, static_cast<size_t>(rows) * ngr * sizeof(__half)), "malloc sc");
+    check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc tx");
+    check_cu(cudaMalloc(&d_out, static_cast<size_t>(N_max) * out_stride * sizeof(float)), "malloc tout");
+    check_cu(cudaMemcpy(d_s8, h_s8.data(), h_s8.size(), cudaMemcpyHostToDevice), "H2D s8");
+    check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D tx");
+
+    strata::q4lite::gpu::repack_s8_to_q4g64(d_s8, rows, K, d_q4, d_sc, 0);
+    if (!check_cu(cudaDeviceSynchronize(), "sync repack_s8_to_q4g64")) return false;
+
+    double min_cos = 1.0;
+    bool bounds_ok = true;
+    for (int N : {1, 3}) {
+        check_cu(cudaMemset(d_out, 0, static_cast<size_t>(N_max) * out_stride * sizeof(float)), "zero tout");
+        strata::q4lite::gpu::gemv_q4g64(d_q4, d_sc, rows, K, d_x, N, d_out + off, out_stride, 0);
+        if (!check_cu(cudaDeviceSynchronize(), "sync gemv_q4g64")) return false;
+        std::vector<float> h_out(static_cast<size_t>(N) * out_stride, 0.0f);
+        check_cu(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H tout");
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (int t = 0; t < N; ++t) {
+            for (int r = 0; r < off; ++r) if (h_out[t * out_stride + r] != 0.0f) bounds_ok = false;
+            for (int r = off + rows; r < out_stride; ++r) if (h_out[t * out_stride + r] != 0.0f) bounds_ok = false;
+            for (int r = 0; r < rows; ++r) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) ref += static_cast<double>(h_w[static_cast<size_t>(r) * K + k]) * h_x[static_cast<size_t>(t) * K + k];
+                const double got = h_out[t * out_stride + off + r];
+                dot += ref * got;
+                nr += ref * ref;
+                ng += got * got;
+            }
+        }
+        const double cos = (nr > 0 && ng > 0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
+        if (cos < min_cos) min_cos = cos;
+    }
+    std::printf("[Test L tiered_q4g64] min_cos = %.6f | bounds_ok = %d\n", min_cos, bounds_ok ? 1 : 0);
+    cudaFree(d_s8); cudaFree(d_q4); cudaFree(d_sc); cudaFree(d_x); cudaFree(d_out);
+    return bounds_ok && min_cos > 0.995;
+}
+
 }  // namespace
 
 int main() {
@@ -975,6 +1046,7 @@ int main() {
     ok = ok && test_cpu_vs_gpu_parity(11, "E8P12");
     ok = ok && test_cpu_vs_gpu_parity(12, "QTIP-2.5");
     ok = ok && test_cpu_vs_gpu_parity(13, "QTIP-3.0");
+    ok = ok && test_tiered_q4g64();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     if (ok) ok = bench_tier2_moe_speed();
     return ok ? 0 : 1;

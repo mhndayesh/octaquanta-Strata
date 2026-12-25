@@ -1792,14 +1792,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
             for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
             L::fwht128(I.xr, I.xlast, n_logits, D, st);
-            gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            gemv_head(*m_, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
             L::fwht128(xl, I.xlast, n_logits, D, st);
             if (use_vhead_bp) {
                 gpu::bw_vhead_argmax(m_->vhead_bp, I.vhead_sc, I.xlast, n_logits, I.d_argmax, st);
             } else {
-                gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+                gemv_head(*m_, I.xlast, n_logits, I.lg, c.V, st);
             }
         }
     };

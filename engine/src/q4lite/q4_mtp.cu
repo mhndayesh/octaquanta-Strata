@@ -1248,7 +1248,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else {
-            gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
+            gemv_head(*tgt, xlast, 1, lg, c.V, s);
             if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);
         }

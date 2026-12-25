@@ -192,6 +192,11 @@ public:
     int device() const { return device_; }
     std::vector<Layer> layers;
     DevMat embed, head;              // S8_K [V, D]
+    bool head_tiered = false;
+    int head_hot_rows = 0, head_cold_rows = 0, head_tail_rows = 0;
+    DevMat head_hot, head_tail;      // packed S8_K slices [0..K-1] and [V-tail..V-1]
+    const uint32_t* head_cold_q4 = nullptr;
+    const void* head_cold_sc = nullptr;   // __half [head_cold_rows, D/64]
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes
     HcWeights mixer;                 // final hyper_connection_mixer (no inject)
     const uint8_t* d_sec4 = nullptr;
@@ -227,5 +232,18 @@ private:
     const int8_t** odce8_hot_dn_tab_ = nullptr;
     friend struct LoaderImpl;
 };
+
+inline void gemv_head(const GpuModel& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (!m.head_tiered) {
+        gemv_dense(m.head, x, N, out, out_stride, s);
+        return;
+    }
+    if (m.head_hot_rows > 0)
+        gemv_dense(m.head_hot, x, N, out, out_stride, s);
+    if (m.head_cold_rows > 0)
+        gpu::gemv_q4g64(m.head_cold_q4, m.head_cold_sc, m.head_cold_rows, m.cfg.D, x, N, out + m.head_hot_rows, out_stride, s);
+    if (m.head_tail_rows > 0)
+        gemv_dense(m.head_tail, x, N, out + (m.cfg.V - m.head_tail_rows), out_stride, s);
+}
 
 }  // namespace strata::q4lite

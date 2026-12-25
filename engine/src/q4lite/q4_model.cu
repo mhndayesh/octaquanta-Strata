@@ -32,6 +32,7 @@ struct LoaderImpl {
     bool stream_pack = false;
     bool bf16_gates = false;
     int compact_trunk_mode = 0;   // 0=off, 1=s4, 2=gdn_s4, 3=s6
+    int tiered_head_k = 0;        // STRATA_Q4_TIERED_HEAD: 0=off, >0=hot INT8 prefix rows (middle cold Q4_G64, tail 512 INT8)
     size_t cursor = 0;
     uint8_t* stage = nullptr;
     uint8_t* d_stage = nullptr;
@@ -224,6 +225,88 @@ struct LoaderImpl {
         return true;
     }
 
+    bool tiered_head_mat(const std::string& name, int V, int D) {
+        const TensorInfo* t = find(name);
+        if (!t || !shape_is(*t, {V, D})) return false;
+        if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8 || (D % 256) != 0) {
+            return mat(name, V, D, m.head);
+        }
+        const int tail = (V >= 1024) ? 512 : 0;
+        const int hot = std::max(0, std::min(tiered_head_k, V - tail));
+        const int cold = V - hot - tail;
+        if (cold <= 0) return mat(name, V, D, m.head);
+
+        const size_t ngr = static_cast<size_t>(D / 64);
+        const size_t hot_qb = static_cast<size_t>(hot) * D;
+        const size_t hot_eb = static_cast<size_t>(hot) * ngr * 4;
+        const size_t cold_qb = static_cast<size_t>(cold) * static_cast<size_t>(D / 8) * 4;
+        const size_t cold_sb = static_cast<size_t>(cold) * ngr * 2;
+        const size_t tail_qb = static_cast<size_t>(tail) * D;
+        const size_t tail_eb = static_cast<size_t>(tail) * ngr * 4;
+
+        const size_t hq_at = hot > 0 ? slot(hot_qb) : 0;
+        const size_t he_at = hot > 0 ? slot(hot_eb) : 0;
+        const size_t cq_at = slot(cold_qb);
+        const size_t cs_at = slot(cold_sb);
+        const size_t tq_at = tail > 0 ? slot(tail_qb) : 0;
+        const size_t te_at = tail > 0 ? slot(tail_eb) : 0;
+
+        m.head.code = 8; m.head.rows = V; m.head.cols = D; m.head.p = nullptr; m.head.qp = nullptr; m.head.ep = nullptr;
+        m.head_tiered = true;
+        m.head_hot_rows = hot;
+        m.head_cold_rows = cold;
+        m.head_tail_rows = tail;
+        m.head_hot.code = 8; m.head_hot.rows = hot; m.head_hot.cols = D; m.head_hot.p = nullptr;
+        m.head_hot.qp = (dry || hot == 0) ? nullptr : reinterpret_cast<const int8_t*>(dev(hq_at));
+        m.head_hot.ep = (dry || hot == 0) ? nullptr : reinterpret_cast<const float*>(dev(he_at));
+        m.head_cold_q4 = dry ? nullptr : reinterpret_cast<const uint32_t*>(dev(cq_at));
+        m.head_cold_sc = dry ? nullptr : reinterpret_cast<const void*>(dev(cs_at));
+        m.head_tail.code = 8; m.head_tail.rows = tail; m.head_tail.cols = D; m.head_tail.p = nullptr;
+        m.head_tail.qp = (dry || tail == 0) ? nullptr : reinterpret_cast<const int8_t*>(dev(tq_at));
+        m.head_tail.ep = (dry || tail == 0) ? nullptr : reinterpret_cast<const float*>(dev(te_at));
+
+        const size_t tot_bytes = hot_qb + hot_eb + cold_qb + cold_sb + tail_qb + tail_eb;
+        m.trunk_bytes += tot_bytes;
+        if (!dry) {
+            const size_t row_b = static_cast<size_t>(D / 256) * sk_bytes(8);
+            const int max_r = std::max(1, static_cast<int>(kStage / row_b));
+            const uint64_t base = f.section_offset(1) + t->off;
+            auto pack_s8_slice = [&](int r_start, int n_rows, size_t q_at, size_t e_at) -> bool {
+                int8_t* qd = reinterpret_cast<int8_t*>(m.arena_ + q_at);
+                float* ed = reinterpret_cast<float*>(m.arena_ + e_at);
+                for (int i = 0; i < n_rows; i += max_r) {
+                    const int nr = std::min(max_r, n_rows - i);
+                    const size_t nb = static_cast<size_t>(nr) * row_b;
+                    if (!f.reader().read_at(base + static_cast<uint64_t>(r_start + i) * row_b, stage, nb, err)) return false;
+                    cudaError_t e = cudaMemcpy(d_stage, stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (tiered head S8_K)"); return false; }
+                    ling32::gpu::repack_s8(d_stage, nr, D, qd + static_cast<size_t>(i) * D, ed + static_cast<size_t>(i) * ngr, 0);
+                }
+                return true;
+            };
+            if (hot > 0 && !pack_s8_slice(0, hot, hq_at, he_at)) return false;
+            {
+                uint32_t* q4d = reinterpret_cast<uint32_t*>(m.arena_ + cq_at);
+                uint16_t* scd = reinterpret_cast<uint16_t*>(m.arena_ + cs_at);
+                for (int i = 0; i < cold; i += max_r) {
+                    const int nr = std::min(max_r, cold - i);
+                    const size_t nb = static_cast<size_t>(nr) * row_b;
+                    if (!f.reader().read_at(base + static_cast<uint64_t>(hot + i) * row_b, stage, nb, err)) return false;
+                    cudaError_t e = cudaMemcpy(d_stage, stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (tiered head Q4_G64)"); return false; }
+                    gpu::repack_s8_to_q4g64(d_stage, nr, D, q4d + static_cast<size_t>(i) * static_cast<size_t>(D / 8), scd + static_cast<size_t>(i) * ngr, 0);
+                }
+            }
+            if (tail > 0 && !pack_s8_slice(hot + cold, tail, tq_at, te_at)) return false;
+            cudaError_t se = cudaDeviceSynchronize();
+            if (se != cudaSuccess) { err = cuda_err(se, "tiered lm_head repack sync"); return false; }
+            const double full_mib = (static_cast<double>(V) * (D + ngr * 4)) / 1048576.0;
+            std::fprintf(stderr, "q4lite: tiered lm_head active: hot=%d S8, cold=%d Q4_G64, tail=%d S8 (%.1f MiB vs %.1f MiB full S8)\n",
+                         hot, cold, tail, tot_bytes / 1048576.0, full_mib);
+        }
+        return true;
+    }
+
     bool trunk() {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
@@ -243,7 +326,11 @@ struct LoaderImpl {
             m.trunk_bytes += 2048 + 512;
         }
         if (m.layer_end >= c.n_layers) {
-            if (!mat("lm_head.weight", c.V, D, m.head)) return false;
+            if (tiered_head_k > 0) {
+                if (!tiered_head_mat("lm_head.weight", c.V, D)) return false;
+            } else {
+                if (!mat("lm_head.weight", c.V, D, m.head)) return false;
+            }
         }
         if (m.layer_start == 0) {
             if (opt.embed_on_host) {
@@ -374,6 +461,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 const char* mname = L.compact_trunk_mode == 3 ? "s6" : (L.compact_trunk_mode == 2 ? "gdn_s4" : "s4");
                 std::fprintf(stderr, "q4lite: trunk compaction mode=%s active\n", mname);
             }
+            if (const char* th = std::getenv("STRATA_Q4_TIERED_HEAD")) {
+                const int v = std::atoi(th);
+                if (v == 1) L.tiered_head_k = 32768;
+                else if (v > 1) L.tiered_head_k = v;
+            }
         }
 #if defined(STRATA_USE_HIP)
         // On RDNA3/4 wave32 HIP, FP32 k_router outperforms BF16 k_router_bf16 unless explicitly requested.
@@ -404,7 +496,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     e = cudaMallocHost(&st, kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
     L.stage = static_cast<uint8_t*>(st);
-    if (L.stream_pack) {
+    if (L.stream_pack || L.tiered_head_k > 0) {
         e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
         if (e != cudaSuccess) { cudaFreeHost(st); err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
     }
@@ -716,6 +808,12 @@ void GpuModel::release() {
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
     d_vram_slab_ptrs = nullptr;
+    head_tiered = false;
+    head_hot_rows = head_cold_rows = head_tail_rows = 0;
+    head_hot = DevMat{};
+    head_tail = DevMat{};
+    head_cold_q4 = nullptr;
+    head_cold_sc = nullptr;
     layers.clear();
     experts.clear();
 }
