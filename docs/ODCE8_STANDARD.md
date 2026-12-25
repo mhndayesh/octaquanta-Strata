@@ -13,7 +13,7 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 | Superblock size (256 weights) | **`102 B`** (`6 B` hdr + `32 × 3 B`) | **`70 B`** (`6 B` hdr + `32 × 2 B`) |
 | Header layout | `fp16 D` + `4 × u8 sub-scales u[0..3]` (one per 64 weights) | Same |
 | Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same |
-| Exact integer range (`2 * p[i]`) | **`[-15 .. +14]`** (30 unique ints) | **`[-8 .. +8]`** |
+| Exact integer range (`2 * p[i]`) | **`[-16 .. +14]`** (31 unique ints; e.g., payload `04 00 00` decodes first coordinate to `-16`) | **`[-8 .. +8]`** |
 | `code_signed(code)` | `true` | `true` |
 | `S_xd` scaling | **None** (zero `S_xd` division) | **None** |
 | Required manifest tensors | `odce8.rht_signs.2048` (`2048 B` `int8`), `odce8.rht_signs.512` (`512 B` `int8`) | Same |
@@ -26,9 +26,9 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 5. **Output un-rotation + combine:** `y = sum_k w_k * RHT_inv(y_e, signs_2048) + sigmoid(sg) * y_shared`.
 
 ### Standard Companion Formats
-- **Bit-exact 5-bit hot-expert VRAM cache (`STRATA_ODCE8_HOT_BITS=5`, default):** Packs `ODCE8_3B` (`[-15..+14]`) with **bias `+16`** (`[1..30] ⊂ [0..31]`) into **`160 B / 256 weights`** (`1.875 MiB/expert` vs `3.00 MiB/expert` for `int8`). Verified **`0.000000e+00`** max abs diff (`Test H`).
+- **Bit-exact 5-bit hot-expert VRAM cache (`STRATA_ODCE8_HOT_BITS=5`, default):** Packs `ODCE8_3B` (`[-16..+14]`) with **bias `+16`** (`[0..30] ⊂ [0..31]`) into **`160 B / 256 weights`** (`1.875 MiB/expert` vs `3.00 MiB/expert` for `int8`). Verified **`0.000000e+00`** max abs diff (`Test H`, including `-16` boundary payload `04 00 00`).
 - **External `STRP v1` profile (`terminal/data/qwen4_strp_ranks.bin`):** Ranks hot experts per layer for VRAM placement and hot-cache pre-decoding.
-- **`Q4-MALL` MTP draft head (`--mtp-q4` / `STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1`):** Compresses MTP draft weights from `203.4 MiB` (`fp32`) to **`28.7 MiB`**, fitting inside L3/Infinity Cache.
+- **`Q4-MALL` MTP draft head (`--mtp <path> --spec 2` with `STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1`):** Compresses MTP draft weights from `203.4 MiB` (`fp32`) to **`28.7 MiB`**, fitting inside L3/Infinity Cache.
 - **1-GPU `gdn_s4` trunk compaction (`STRATA_Q4_TRUNK_COMPACT=gdn_s4`):** Opt-in load-time compaction keeping `hyper_connection` and `shared_expert` in `S8_K` while shrinking GDN trunk projections to fit all `10,240/10,240` full-3-bit experts on a single 16 GB GPU (`16/16`, `0 loops`).
 
 ---
@@ -103,7 +103,7 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ---
 
-## 5. Verified Benchmark Reference (Dual 16 GB AMD RX 9070 XT, `T-017`)
+## 5. Verified Benchmark Reference (Dual 16 GB AMD RX 9070 XT)
 
 | Model & Setup | 16-Prompt *(loops)* | **Prefill** *(reading, `pp512`)* | **Decode** *(typing, `tg128`)* | **Avg 16-Prompt Decode** *(peak)* | Hot-Cache Hit Rate |
 |---|---:|---:|---:|---:|---|
@@ -111,3 +111,13 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** *(116.40 peak)* | `2,143+1,812` exp (`48.75%/62.28%`) |
 | **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` *(plain)* | **16/16** (`0`) | **1,782.56 t/s** | **76.49 t/s** | **76.47 t/s** | `2,143+1,812` exp (`47.75%/61.73%`) |
 | **`v2_int8`** (`OQ3_HQ`), 1 GPU `gdn_s4` (`10,240/0` VRAM) | **16/16** (`0`) | **1,801.24 t/s** | **84.85 t/s** | **86.59 t/s** | `0` *(all in VRAM)* |
+
+---
+
+## 6. 4-Vendor Compile CI
+
+`.github/workflows/q4lite-odce8-ci.yml` compiles all 4 GPU backends + CPU tests on every push/PR touching `q4lite`/`metal`/`ODCE8` (or via `workflow_dispatch`):
+- **CUDA (`12.9` & `13.0`):** `strata-q4-lite`, `q4_odce8_gpu_test`, `q4_specmoeoff_cpu_test` (`-DQ4LITE_BW_Q4=ON`)
+- **HIP (`ROCm 7.2.4`):** `gfx1030;gfx1100;gfx1151;gfx1201` + `q4_specmoeoff_cpu_test`
+- **SYCL (`oneAPI 2026.1`):** `engine/src/q4lite/sycl/port` target `strata-q4-lite` (`intel_gpu_bmg_g31`)
+- **Metal (`macos-26` + `metal-cpp_26`):** `strata`, `sk_codes_parity`, and `xcrun -sdk macosx metal -c` compile checks for `sk_codes.metal`, `q4m_moe.metal`, and `q4m_mm.metal`

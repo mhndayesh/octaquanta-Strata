@@ -432,6 +432,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             cudaFreeHost(st);
             return false;
         }
+        if (cfg.D != 2048 || cfg.I_moe != 512) {
+            err = "odce8_rht SYCL port supports cfg.D == 2048 and cfg.I_moe == 512 only";
+            cudaFreeHost(st);
+            return false;
+        }
         std::vector<uint8_t> r2048, r512;
         if (!f.read_tensor(*s2048, 1, r2048, err) || !f.read_tensor(*s512, 1, r512, err)) {
             cudaFreeHost(st);
@@ -445,8 +450,15 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             cudaFreeHost(st);
             return false;
         }
-        cudaMemcpy(p2048, r2048.data(), 2048, cudaMemcpyHostToDevice);
-        cudaMemcpy(p512, r512.data(), 512, cudaMemcpyHostToDevice);
+        cudaError_t ce = cudaMemcpy(p2048, r2048.data(), 2048, cudaMemcpyHostToDevice);
+        if (ce == cudaSuccess) ce = cudaMemcpy(p512, r512.data(), 512, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            cudaFree(p2048);
+            cudaFree(p512);
+            err = cuda_err(ce, "cudaMemcpy (ODCE8 RHT signs)");
+            cudaFreeHost(st);
+            return false;
+        }
         packed_bufs_.push_back(p2048);
         packed_bufs_.push_back(p512);
         d_rht_signs_2048 = static_cast<const int8_t*>(p2048);

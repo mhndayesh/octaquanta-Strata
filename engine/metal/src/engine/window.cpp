@@ -1546,9 +1546,18 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Dispatch fw;
         const int nn = N;
         if (sx_odce8_rht_) {
+            if (rot_) {
+                mtl::Dispatch unrot;
+                unrot.p = P(lsx_, "q4m_fwht128", {}, "q4m_fwht128");
+                unrot.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)};
+                unrot.grid[0] = (N / 128 + 3) / 4;
+                unrot.grid[1] = ntok;
+                unrot.tg[0] = 128;
+                push(ds, unrot);
+            }
             const int inv0 = 0;
             fw.p = P(lsx_, "q4m_odce8_rht", {}, "q4m_odce8_rht");
-            fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(sxr_), mtl::Arg::V(nn), mtl::Arg::V(inv0)};
+            fw.args = {mtl::Arg::B(rot_ ? sxr_ : XF_.b), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(sxr_), mtl::Arg::V(nn), mtl::Arg::V(inv0)};
             fw.grid[0] = ntok;
             fw.tg[0] = 256;
             push(ds, fw);

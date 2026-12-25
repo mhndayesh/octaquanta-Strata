@@ -1,0 +1,142 @@
+name: q4lite ODCE8 4-Vendor Compile CI
+
+# Compile-check OctaQuanta (ODCE8) across all 4 Strata GPU backends + CPU tests:
+#   - NVIDIA CUDA (12.9 & 13.0, sm_60..sm_120, -DQ4LITE_BW_Q4=ON)
+#   - AMD ROCm/HIP (ROCm 7.2.4, gfx1030..gfx1201)
+#   - Intel Arc SYCL (oneAPI 2026.1, intel_gpu_bmg_g31)
+#   - Apple Silicon Metal (macos-26, metal-cpp_26 + xcrun metal -c on ODCE8 MSL kernels)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [odce8-q4lite]
+    paths:
+      - .github/workflows/q4lite-odce8-ci.yml
+      - docs/ODCE8_STANDARD.md
+      - engine/src/q4lite/**
+      - engine/tests/q4lite/**
+      - engine/metal/**
+  pull_request:
+    paths:
+      - .github/workflows/q4lite-odce8-ci.yml
+      - docs/ODCE8_STANDARD.md
+      - engine/src/q4lite/**
+      - engine/tests/q4lite/**
+      - engine/metal/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: q4lite-odce8-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cuda:
+    name: CUDA ${{ matrix.cuda }} (q4lite ODCE8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: nvidia/cuda:${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cuda: '12.9', image: '12.9.1-devel-ubuntu24.04', archs: '60;70;80;86' }
+          - { cuda: '13.0', image: '13.0.2-devel-ubuntu24.04', archs: '75;86;89;90;120' }
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure & build q4lite CUDA
+        run: |
+          cmake -S engine/src/q4lite -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DQ4LITE_CUDA_ARCH=${{ matrix.archs }}" -DQ4LITE_BW_Q4=ON
+          cmake --build build-cuda --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j "$(nproc)"
+      - name: Run CPU SpecMoEOff++ test
+        run: ./build-cuda/q4_specmoeoff_cpu_test
+
+  hip:
+    name: HIP ROCm 7.2.4 (q4lite ODCE8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure & build q4lite HIP
+        run: |
+          cmake -S engine/src/q4lite -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1030;gfx1100;gfx1151;gfx1201" \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm
+          cmake --build build-hip --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j "$(nproc)"
+      - name: Run CPU SpecMoEOff++ test
+        run: ./build-hip/q4_specmoeoff_cpu_test
+
+  sycl:
+    name: SYCL oneAPI 2026.1 (q4lite ODCE8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: ubuntu:24.04
+    steps:
+      - name: Tools and oneAPI 2026.1
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build wget gpg
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure & build q4lite SYCL
+        shell: bash
+        run: |
+          . /opt/intel/oneapi/setvars.sh --force >/dev/null
+          cmake -S engine/src/q4lite/sycl/port -B build-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx \
+            -DQ4LITE_SYCL=ON -DQ4LITE_SYCL_TARGETS=intel_gpu_bmg_g31
+          cmake --build build-sycl --target strata-q4-lite -j "$(nproc)"
+
+  metal:
+    name: Metal macOS-26 (ODCE8 MSL & sk_codes_parity)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: brew install ninja
+      - name: metal-cpp
+        run: |
+          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
+          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+      - name: Compile ODCE8 Metal shader libraries
+        run: |
+          mkdir -p _msl_check
+          cp engine/metal/kernels/sk_codes.metal _msl_check/sk.metal
+          cat engine/metal/kernels/sk_codes.metal engine/metal/kernels/q4m_moe.metal > _msl_check/q4m_moe.metal
+          cat engine/metal/kernels/sk_codes.metal engine/metal/kernels/q4m_moe.metal engine/metal/kernels/q4m_mm.metal > _msl_check/q4m_mm.metal
+          xcrun -sdk macosx metal -c _msl_check/sk.metal -o _msl_check/sk.air
+          xcrun -sdk macosx metal -c _msl_check/q4m_moe.metal -o _msl_check/q4m_moe.air
+          xcrun -sdk macosx metal -c _msl_check/q4m_mm.metal -o _msl_check/q4m_mm.air
+      - name: Configure & build Metal strata + sk_codes_parity
+        run: |
+          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp"
+          cmake --build build-metal --target strata sk_codes_parity -j "$(sysctl -n hw.ncpu)"

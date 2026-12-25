@@ -374,6 +374,9 @@ static bool test_odce8_3b_hot_cache_parity() {
             const __half d = __float2half(0.05f);
             std::memcpy(blk, &d, 2);
             blk[2] = blk[3] = blk[4] = blk[5] = 255;
+            if (r == 0 && s == 0) {
+                blk[6] = 0x04; blk[7] = 0x00; blk[8] = 0x00;  // explicit -16 lower-bound boundary
+            }
         }
     }
     std::vector<float> h_x(D);
@@ -490,6 +493,9 @@ static bool test_odce8_3b_hot_cache_p5_parity() {
             const __half d = __float2half(0.05f);
             std::memcpy(blk, &d, 2);
             blk[2] = blk[3] = blk[4] = blk[5] = 255;
+            if (r == 0 && s == 0) {
+                blk[6] = 0x04; blk[7] = 0x00; blk[8] = 0x00;  // explicit -16 lower-bound boundary
+            }
         }
     }
     std::vector<float> h_x(D);
@@ -712,8 +718,20 @@ static bool test_cpu_vs_gpu_parity(int code, const char* name) {
     cudaMemcpy(gpu_dot.data(), d_dot, gpu_dot.size() * 4, cudaMemcpyDeviceToHost);
     cudaFree(d_W); cudaFree(d_x); cudaFree(d_dec); cudaFree(d_dot);
     float max_dec = 0.0f, max_dot = 0.0f;
-    for (int i = 0; i < K; ++i) max_dec = std::max(max_dec, std::fabs(cpu_dec[i] - gpu_dec[i]));
-    for (int r = 0; r < rows; ++r) max_dot = std::max(max_dot, std::fabs(cpu_dot[r] - gpu_dot[r]));
+    for (int i = 0; i < K; ++i) {
+        if (!std::isfinite(cpu_dec[i]) || !std::isfinite(gpu_dec[i])) {
+            std::printf("[Test K cpu_vs_gpu %s] FAIL non-finite decode at %d\n", name, i);
+            return false;
+        }
+        max_dec = std::max(max_dec, std::fabs(cpu_dec[i] - gpu_dec[i]));
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (!std::isfinite(cpu_dot[r]) || !std::isfinite(gpu_dot[r])) {
+            std::printf("[Test K cpu_vs_gpu %s] FAIL non-finite dot at %d\n", name, r);
+            return false;
+        }
+        max_dot = std::max(max_dot, std::fabs(cpu_dot[r] - gpu_dot[r]));
+    }
     std::printf("[Test K cpu_vs_gpu %s] max_dec_diff = %.6e  max_dot_diff = %.6e\n", name, max_dec, max_dot);
     return max_dec == 0.0f && max_dot < 1e-4f;
 }

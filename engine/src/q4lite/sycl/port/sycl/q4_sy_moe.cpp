@@ -727,7 +727,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 }
 
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s) {
-    if (N <= 0 || dim <= 0) return;
+    if (N <= 0 || dim <= 0 || dim > 2048 || (dim & (dim - 1)) != 0) return;
     const int block = (dim >= 2048) ? 256 : 128;
     const size_t smem = static_cast<size_t>(dim) * sizeof(float);
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(dim));
@@ -761,7 +761,7 @@ void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, in
 
 void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s) {
     const int P = N * top_k;
-    if (P <= 0 || I <= 0) return;
+    if (P <= 0 || I <= 0 || I > 512 || (I & (I - 1)) != 0 || (I & 63) != 0) return;
     const int block = 128;
     const size_t smem = static_cast<size_t>(2 * I) * sizeof(float);
     const float inv_sqrt_I = 1.0f / std::sqrt(static_cast<float>(I));
