@@ -117,6 +117,8 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    int layer_start = 0;             // whole-layer pipeline split: first owned layer (inclusive)
+    int layer_end = -1;              // whole-layer pipeline split: last owned layer (exclusive; -1 = cfg.n_layers)
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -183,6 +185,10 @@ public:
     void release();
 
     Q4Cfg cfg;
+    int layer_start = 0;
+    int layer_end = 0;
+    bool has_layer(int il) const { return il >= layer_start && il < layer_end; }
+    int device() const { return device_; }
     std::vector<Layer> layers;
     DevMat embed, head;              // S8_K [V, D]
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes

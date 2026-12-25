@@ -61,7 +61,10 @@ public:
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
         int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        for (int il = 0; il < nl; ++il) {
+            if (!m.has_layer(il)) continue;
+            (c.is_full[il] ? n_a : n_g)++;
+        }
         int kv_fmt = opt.kv_format;
         if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
@@ -187,6 +190,7 @@ public:
         };
         int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {
+            if (!m.has_layer(il)) continue;
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
                 assign_gdn_s(g.st);
@@ -253,6 +257,7 @@ public:
         for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers (T_ == 1 here: no Loop)
             int n_seen = 0;
             for (int il = 0; il < nl; ++il) {
+                if (!m.has_layer(il)) continue;
                 const int sl = il + k * nl;
                 if (!c.is_full[il]) {
                     G& g = gdn_[sl];

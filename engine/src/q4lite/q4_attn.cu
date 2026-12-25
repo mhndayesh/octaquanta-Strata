@@ -42,8 +42,13 @@ constexpr int kTail = 3;   // ixb - 1
 
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
 
-float* g_cos = nullptr;
-float* g_sin = nullptr;
+float* g_cos[64] = {};
+float* g_sin[64] = {};
+inline int attn_cur_dev() {
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); d = 0; }
+    return (d >= 0 && d < 64) ? d : 0;
+}
 
 bool shape_ok(const AttnShape& s, std::string& err) {
     const auto& g = strata::core::kCompiledGeometry;
@@ -259,8 +264,10 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
             upload_steps(s, sc, N, p0, stream);
             if (steps_uploaded) *steps_uploaded = true;
         }
-        for (int t = 0; t < N; ++t)
-            K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos, g_sin, stream);
+        for (int t = 0; t < N; ++t) {
+            const int d_cur = attn_cur_dev();
+            K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos[d_cur], g_sin[d_cur], stream);
+        }
     }
     if (st.ix_i8 && st.ix_env) {
         halo_qsa::halo_ix_update_range(st.ix_pooled, p0, N, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
@@ -668,26 +675,30 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
         setenv("STRATA_ATTN_DAILY", "1", 1);
 #endif
     }
-    if (g_cos) attn_global_release();
+    const int dev = attn_cur_dev();
+    if (g_cos[dev]) attn_global_release();
     const int pairs = s.n_rot / 2;
     std::vector<float> hc((size_t) max_pos * pairs), hs((size_t) max_pos * pairs);
     K::build_rope_table(s.n_rot, K::rope_scaling(), max_pos, hc.data(), hs.data());
-    if (cudaMalloc((void**) &g_cos, hc.size() * 4) != cudaSuccess || cudaMalloc((void**) &g_sin, hs.size() * 4) != cudaSuccess) {
+    if (cudaMalloc((void**) &g_cos[dev], hc.size() * 4) != cudaSuccess || cudaMalloc((void**) &g_sin[dev], hs.size() * 4) != cudaSuccess) {
         err = "attn_global_init: cudaMalloc failed";
         return false;
     }
-    cudaMemcpy(g_cos, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(g_sin, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-    K::rope_table_set(g_cos, g_sin, max_pos, K::rope_scaling());
+    cudaMemcpy(g_cos[dev], hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_sin[dev], hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+    K::rope_table_set(g_cos[dev], g_sin[dev], max_pos, K::rope_scaling());
     return true;
 }
 
 void attn_global_release() {
-    if (g_cos) K::rope_table_release(g_cos);
-    cudaFree(g_cos);
-    cudaFree(g_sin);
-    g_cos = g_sin = nullptr;
-    gpu::bw_qsa_release();
+    const int dev = attn_cur_dev();
+    if (g_cos[dev]) K::rope_table_release(g_cos[dev]);
+    cudaFree(g_cos[dev]);
+    cudaFree(g_sin[dev]);
+    g_cos[dev] = g_sin[dev] = nullptr;
+    bool any = false;
+    for (int i = 0; i < 64; ++i) if (g_cos[i]) { any = true; break; }
+    if (!any) gpu::bw_qsa_release();
 }
 
 size_t attn_verify_bytes(const AttnShape& s, int max_n) {
@@ -1376,9 +1387,10 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
         //    - committed blocks b < pos0/4 are already exact in st.ix_pooled
         //    - intra-window blocks pos0/4 <= b < n_bid[t] are overwritten per-node along d_anc[t]
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);
-        if (g_cos && g_sin) {
+        const int d_cur = attn_cur_dev();
+        if (g_cos[d_cur] && g_sin[d_cur]) {
             k_tree_intra_block_scores<<<dim3(n, 5), 128, 0, stream>>>(
-                st.ix_tail, sc.raw, w.ixk_g, sc.qi, d.steps, d.pos0_save, d_anc, g_cos, g_sin, sc.max_blocks, sc.sel_scores);
+                st.ix_tail, sc.raw, w.ixk_g, sc.qi, d.steps, d.pos0_save, d_anc, g_cos[d_cur], g_sin[d_cur], sc.max_blocks, sc.sel_scores);
         }
         int dev_bw = 0;
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
@@ -1733,7 +1745,8 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
         }
 
         // 4. Batched indexer append across B slots (1..4 launches instead of B)
-        if (g_cos && g_sin) {
+        const int d_cur = attn_cur_dev();
+        if (g_cos[d_cur] && g_sin[d_cur]) {
             for (int r0 = 0; r0 < B; r0 += kHaloBatchChunk) {
                 const int nb = std::min(kHaloBatchChunk, B - r0);
                 HaloIxAppendSlots a{};
@@ -1747,7 +1760,7 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
                     a.pos[i] = pos_of[r0 + i];
                 }
                 k_halo_batch_ix_append<<<(unsigned) nb, 256, 0, stream>>>(
-                    a, sc.raw + (size_t) r0 * s.ixd, w.ixk_g, g_cos, g_sin, sts[0]->max_ctx);
+                    a, sc.raw + (size_t) r0 * s.ixd, w.ixk_g, g_cos[d_cur], g_sin[d_cur], sts[0]->max_ctx);
             }
         } else {
             for (int r = 0; r < B; ++r) {

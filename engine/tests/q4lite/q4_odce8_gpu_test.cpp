@@ -426,6 +426,54 @@ static bool test_odce8_3b_hot_cache_parity() {
     return max_diff == 0.0f;
 }
 
+static bool test_s8k_to_s4k_roundtrip() {
+    const size_t n_sb = 16;
+    std::vector<uint8_t> src(n_sb * 262), dst(n_sb * 134);
+    std::vector<float> orig(n_sb * 256), recon(n_sb * 256);
+    for (size_t s = 0; s < n_sb; ++s) {
+        uint8_t* p = src.data() + s * 262;
+        const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.02f);
+        std::memcpy(p, &dh, 2);
+        const float d = strata::q4lite::q4_fp16_to_f32(dh);
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t u = static_cast<uint8_t>(120 + 35 * g);
+            p[2 + g] = u;
+            const float eff = d * (static_cast<float>(u) / 255.0f);
+            for (int i = 0; i < 64; ++i) {
+                const int8_t q = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrintf(randf(60.0f))))));
+                p[6 + g * 64 + i] = static_cast<uint8_t>(q);
+                orig[s * 256 + g * 64 + i] = static_cast<float>(q) * eff;
+            }
+        }
+    }
+    strata::q4lite::reencode_s8k_to_s4k(src.data(), dst.data(), n_sb);
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* p = dst.data() + s * 134;
+        uint16_t dh = 0;
+        std::memcpy(&dh, p, 2);
+        const float d = strata::q4lite::q4_fp16_to_f32(dh);
+        const uint8_t* pl = p + 6;
+        for (int g = 0; g < 4; ++g) {
+            const float eff = d * (static_cast<float>(p[2 + g]) / 255.0f);
+            for (int i = 0; i < 64; ++i) {
+                const int idx = g * 64 + i;
+                const uint8_t b = pl[idx >> 1];
+                const int q = (idx & 1) ? (b >> 4) : (b & 0x0F);
+                recon[s * 256 + idx] = (static_cast<float>(q) - 7.5f) * eff;
+            }
+        }
+    }
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        dot += double(orig[i]) * double(recon[i]);
+        n0 += double(orig[i]) * double(orig[i]);
+        n1 += double(recon[i]) * double(recon[i]);
+    }
+    const double cos = dot / std::sqrt(n0 * n1);
+    std::printf("[Test G reencode_s8k_to_s4k] cosine = %.6f\n", cos);
+    return cos > 0.995;
+}
+
 }  // namespace
 
 int main() {
@@ -443,6 +491,7 @@ int main() {
     ok = ok && test_moe_act_and_merge();
     ok = ok && test_rht_q8_and_lut();
     ok = ok && test_odce8_3b_hot_cache_parity();
+    ok = ok && test_s8k_to_s4k_roundtrip();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }

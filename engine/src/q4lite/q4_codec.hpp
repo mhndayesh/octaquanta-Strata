@@ -15,8 +15,10 @@
 // Both the CPU and the GPU decode to the same integers q (or half-integers for the 2..6-bit S_K) and form eff = D * (u / 255.0f) in float32.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define Q4_HD __host__ __device__
@@ -225,6 +227,92 @@ Q4_HD inline void odce8_decode_2bytes_i8(uint8_t b0, uint8_t b1, uint32_t& w0, u
     }
     w0 = lo;
     w1 = hi;
+}
+
+inline float q4_fp16_to_f32(uint16_t h) {
+    const uint32_t s = (static_cast<uint32_t>(h) >> 15) & 1u;
+    const uint32_t e = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t m = static_cast<uint32_t>(h) & 0x3FFu;
+    float v;
+    if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
+    else if (e == 31) v = m ? std::nanf("") : INFINITY;
+    else v = std::ldexp(static_cast<float>(m | 0x400u), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+
+inline uint16_t q4_f32_to_fp16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+    }
+    const uint32_t r = mant + 0x1000u;
+    if (r & 0x800000u) {
+        ++exp;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (r >> 13));
+}
+
+// Load-time host compaction: S8_K (262 B / 256 weights) -> S4_K (134 B / 256 weights).
+// S4_K nibble layout matches sk_codecs.cpp unpack_s4k_sb: low nibble = even weight, high nibble = odd weight.
+inline void reencode_s8k_to_s4k(const uint8_t* src, uint8_t* dst, size_t n_sb) {
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* sb_in = src + s * 262;
+        uint8_t* sb_out = dst + s * 134;
+        uint16_t dh_in = 0;
+        std::memcpy(&dh_in, sb_in, 2);
+        const float d_in = q4_fp16_to_f32(dh_in);
+        float w[256];
+        float amax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int g = 0; g < 4; ++g) {
+            const float eff_in = d_in * (static_cast<float>(sb_in[2 + g]) / 255.0f);
+            const int8_t* q_in = reinterpret_cast<const int8_t*>(sb_in + 6 + g * 64);
+            float gm = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                const float v = static_cast<float>(q_in[i]) * eff_in;
+                w[g * 64 + i] = v;
+                const float av = fabsf(v);
+                if (av > gm) gm = av;
+            }
+            amax[g] = gm;
+        }
+        const float max_a = std::max({amax[0], amax[1], amax[2], amax[3]});
+        if (max_a <= 0.0f) {
+            std::memset(sb_out, 0, 134);
+            continue;
+        }
+        const uint16_t dh_out = q4_f32_to_fp16(max_a / 7.5f);
+        const float d_out = q4_fp16_to_f32(dh_out);
+        std::memcpy(sb_out, &dh_out, 2);
+        uint8_t q_out[256];
+        for (int g = 0; g < 4; ++g) {
+            if (d_out <= 0.0f || amax[g] <= 0.0f) {
+                sb_out[2 + g] = 0;
+                for (int i = 0; i < 64; ++i) q_out[g * 64 + i] = 8;
+                continue;
+            }
+            int u = static_cast<int>(std::lrintf((amax[g] / (7.5f * d_out)) * 255.0f));
+            u = std::max(1, std::min(255, u));
+            sb_out[2 + g] = static_cast<uint8_t>(u);
+            const float inv_eff = 1.0f / (d_out * (static_cast<float>(u) / 255.0f));
+            for (int i = 0; i < 64; ++i) {
+                int q = static_cast<int>(std::lrintf(w[g * 64 + i] * inv_eff + 7.5f));
+                q_out[g * 64 + i] = static_cast<uint8_t>(std::max(0, std::min(15, q)));
+            }
+        }
+        uint8_t* pl = sb_out + 6;
+        for (int i = 0; i < 128; ++i) {
+            pl[i] = static_cast<uint8_t>((q_out[2 * i] & 0x0Fu) | ((q_out[2 * i + 1] & 0x0Fu) << 4));
+        }
+    }
 }
 
 }  // namespace strata::q4lite

@@ -31,6 +31,7 @@ struct LoaderImpl {
     bool dry = true;
     bool stream_pack = false;
     bool bf16_gates = false;
+    bool compact_trunk_s4 = false;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
     uint8_t* d_stage = nullptr;
@@ -92,6 +93,39 @@ struct LoaderImpl {
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
         if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
+        const bool keep_s8 = (name == "lm_head.weight" || name == "model.language_model.embed_tokens.weight" ||
+                              name.find("hyper_connection") != std::string::npos ||
+                              name.find("shared_expert.gate_proj") != std::string::npos ||
+                              name.find("shared_expert.up_proj") != std::string::npos);
+        if (compact_trunk_s4 && code == 8 && !keep_s8) {
+            const size_t n_sb_row = static_cast<size_t>(cols / 256);
+            const size_t src_row_b = n_sb_row * 262;
+            const size_t dst_row_b = n_sb_row * 134;
+            const size_t dst_bytes = static_cast<size_t>(rows) * dst_row_b;
+            const size_t at = slot(dst_bytes);
+            if (!dry) {
+                const int max_r = std::max(1, static_cast<int>(kStage / src_row_b));
+                const uint64_t base = f.section_offset(1) + t->off;
+                std::vector<uint8_t> tmp_s4(static_cast<size_t>(std::min(max_r, rows)) * dst_row_b);
+                for (int r0 = 0; r0 < rows; r0 += max_r) {
+                    const int nr = std::min(max_r, rows - r0);
+                    const size_t nb_in = static_cast<size_t>(nr) * src_row_b;
+                    const size_t nb_out = static_cast<size_t>(nr) * dst_row_b;
+                    if (!f.reader().read_at(base + static_cast<uint64_t>(r0) * src_row_b, stage, nb_in, err)) return false;
+                    reencode_s8k_to_s4k(stage, tmp_s4.data(), static_cast<size_t>(nr) * n_sb_row);
+                    cudaError_t e = cudaMemcpy(m.arena_ + at + static_cast<size_t>(r0) * dst_row_b, tmp_s4.data(), nb_out, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (S4_K trunk)"); return false; }
+                }
+            }
+            out.p = dev(at);
+            out.code = kCodeS4K;
+            out.rows = rows;
+            out.cols = cols;
+            out.qp = nullptr;
+            out.ep = nullptr;
+            m.trunk_bytes += dst_bytes;
+            return true;
+        }
         if (stream_pack && pack_ok && code == 8) {
             const size_t qb = static_cast<size_t>(rows) * cols, eb = static_cast<size_t>(rows) * (cols / 64) * 4;
             const size_t q_at = slot(qb), e_at = slot(eb);
@@ -203,26 +237,33 @@ struct LoaderImpl {
             m.d_rht_signs_512 = reinterpret_cast<const int8_t*>(dev(a512));
             m.trunk_bytes += 2048 + 512;
         }
-        if (!mat("lm_head.weight", c.V, D, m.head)) return false;
-        if (opt.embed_on_host) {
-            const TensorInfo* t = find(lm + "embed_tokens.weight");
-            if (!t) return false;
-            if (!dry) {
-                void* hp = nullptr;
-                cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
-                m.h_embed_buf_ = static_cast<uint8_t*>(hp);
-                if (!f.read_tensor(*t, 1, hp, err)) return false;
-                m.h_embed = m.h_embed_buf_;
-            }
-            m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
-        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, false)) {
-            return false;
+        if (m.layer_end >= c.n_layers) {
+            if (!mat("lm_head.weight", c.V, D, m.head)) return false;
         }
-        if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
-        if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        if (m.layer_start == 0) {
+            if (opt.embed_on_host) {
+                const TensorInfo* t = find(lm + "embed_tokens.weight");
+                if (!t) return false;
+                if (!dry) {
+                    void* hp = nullptr;
+                    cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
+                    m.h_embed_buf_ = static_cast<uint8_t*>(hp);
+                    if (!f.read_tensor(*t, 1, hp, err)) return false;
+                    m.h_embed = m.h_embed_buf_;
+                }
+                m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
+            } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, false)) {
+                return false;
+            }
+            if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
+        }
+        if (m.layer_end >= c.n_layers) {
+            if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        }
         m.layers.assign(c.n_layers, Layer{});
         for (int il = 0; il < c.n_layers; ++il) {
+            if (!m.has_layer(il)) continue;
             Layer& L = m.layers[il];
             const std::string p = lm + "layers." + std::to_string(il);
             L.is_full = c.is_full[il] != 0;
@@ -293,6 +334,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
+    layer_start = std::max(0, std::min(opt.layer_start, cfg.n_layers));
+    layer_end = (opt.layer_end > 0 && opt.layer_end <= cfg.n_layers) ? opt.layer_end : cfg.n_layers;
+    if (layer_end <= layer_start) { err = "invalid layer range [" + std::to_string(layer_start) + ", " + std::to_string(layer_end) + ")"; return false; }
     odce8_rht = f.man().odce8_rht;
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
@@ -314,6 +358,13 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         (void) pf; (void) pft;
 #endif
         L.stream_pack = ok;
+        {
+            const char* ts4 = std::getenv("STRATA_Q4_TRUNK_S4");
+            L.compact_trunk_s4 = (ts4 && ts4[0] == '1');
+            if (L.compact_trunk_s4) {
+                std::fprintf(stderr, "q4lite: STRATA_Q4_TRUNK_S4=1 active (compacting non-embed/non-head S8_K trunk -> S4_K)\n");
+            }
+        }
 #if defined(STRATA_USE_HIP)
         // On RDNA3/4 wave32 HIP, FP32 k_router outperforms BF16 k_router_bf16 unless explicitly requested.
         L.bf16_gates = strata::core::q4_arch_env_set("STRATA_Q4_BF16_GATES")

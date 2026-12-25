@@ -89,9 +89,9 @@ struct Opts {
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
 #if defined(STRATA_USE_HIP)
-    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, top = 256, spec = 2, kv_format = 0;
 #endif
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
@@ -170,6 +170,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--gpu2") o.gpu2 = std::atoi(next());
+        else if (a == "--split-layer") o.split_layer = std::atoi(next());
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
@@ -563,7 +565,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
-    const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
+    int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
     void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
     if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
         const uint64_t hold = free0 - (static_cast<uint64_t>(o.vram_cap_mib) << 20);
@@ -584,6 +586,18 @@ int main(int argc, char** argv) {
         }
     }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
+    const bool use_gpu2 = (o.gpu2 >= 0);
+    int split_layer = f.cfg().n_layers;
+    if (use_gpu2) {
+        if (o.gpu2 == o.device) { std::fprintf(stderr, "--gpu2 must differ from --device\n"); return 2; }
+        split_layer = (o.split_layer > 0) ? o.split_layer : (f.cfg().n_layers == 40 ? 30 : (f.cfg().n_layers * 3) / 4);
+        if (split_layer <= 0 || split_layer >= f.cfg().n_layers) { std::fprintf(stderr, "--split-layer must be in 1..%d\n", f.cfg().n_layers - 1); return 2; }
+        el_mode = 0;
+        lo.layer_start = 0;
+        lo.layer_end = split_layer;
+        std::printf("q4lite 2-GPU pipeline: GPU %d layers [0, %d), GPU %d layers [%d, %d) (CPU-staged, zero P2P)\n",
+                    o.device, split_layer, o.gpu2, split_layer, f.cfg().n_layers);
+    }
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     if (halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_PLE_SEED", false) && !model.load_ple_hot_seed(f, err)) {
         std::fprintf(stderr, "PLE hot seed: %s (continuing without GPU hot seed)\n", err.c_str());
@@ -693,7 +707,7 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        if (!model.build_odce8_hot_cache(plan.order, reserve, err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
+        if (!model.build_odce8_hot_cache(plan.order, std::max<uint64_t>(reserve, 2560ull << 20), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
@@ -745,13 +759,53 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    GpuModel model2;
+    if (use_gpu2) {
+        LoadOptions lo2 = lo;
+        lo2.device = o.gpu2;
+        lo2.layer_start = split_layer;
+        lo2.layer_end = f.cfg().n_layers;
+        lo2.embed_on_host = false;
+        if (!model2.load(f, lo2, err)) { std::fprintf(stderr, "load(gpu2): %s\n", err.c_str()); return 1; }
+        EngineOptions eo2 = eo;
+        eo2.device = o.gpu2;
+        std::unique_ptr<Q4Engine> eng2(new Q4Engine());
+        if (!eng2->init(model2, eo2, nullptr, err)) { std::fprintf(stderr, "engine(gpu2): %s\n", err.c_str()); return 1; }
+        const uint64_t freeb2 = q4_free_device_bytes(o.gpu2);
+        const uint64_t reserve2 = std::max<uint64_t>(o.vram_reserve_mb, 2048ull) * (1ull << 20);
+        ExpertPlan plan2;
+        plan2.vram_budget = freeb2 > reserve2 ? freeb2 - reserve2 : 0;
+        std::string how2 = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan2.order, how2)) { std::fprintf(stderr, "expert order(gpu2): %s\n", how2.c_str()); return 1; }
+        if (!model2.load_experts(f, plan2, err)) { std::fprintf(stderr, "load experts(gpu2): %s\n", err.c_str()); return 1; }
+        std::printf("experts(gpu%d): %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), card free before %.2f GiB\n",
+                    o.gpu2, model2.experts_vram, model2.expert_vram_bytes / 1073741824.0,
+                    model2.experts_host, model2.expert_host_bytes / 1073741824.0, freeb2 / 1073741824.0);
+        const bool allow_host_pack2 = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        if (!std::getenv("STRATA_Q4_NO_PACK") && (allow_host_pack2 || model2.experts_host == 0) && !model2.build_packed_s8(reserve2, err)) {
+            std::fprintf(stderr, "pack(gpu2): %s\n", err.c_str()); return 1;
+        }
+        if (!model2.build_odce8_hot_cache(plan2.order, std::max<uint64_t>(reserve2, 6144ull << 20), err)) { std::fprintf(stderr, "odce8 hot cache(gpu2): %s\n", err.c_str()); return 1; }
+        std::printf("q4lite 2-GPU total: %d/%d experts in VRAM (%d host)\n",
+                    model.experts_vram + model2.experts_vram, model.cfg.n_layers * model.cfg.n_exp,
+                    model.experts_host + model2.experts_host);
+        if (!eng.attach_stage1(std::move(eng2), err)) { std::fprintf(stderr, "attach_stage1: %s\n", err.c_str()); return 1; }
+    }
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
     if (use_mtp) {
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
-        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        const int mtp_dev = use_gpu2 ? o.gpu2 : o.device;
+        GpuModel& mtp_model = use_gpu2 ? model2 : model;
+        EngineOptions mtp_eo = eo;
+        mtp_eo.device = mtp_dev;
+        if (!mtp.load(mf, mtp_dev, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
+        if (use_gpu2 && !model2.embed.p && !model2.h_embed) {
+            model2.h_embed = model.h_embed;
+            model2.embed = model.embed;
+        }
+        if (!mtp.init(mtp_model, mtp_eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
@@ -863,15 +917,22 @@ int main(int argc, char** argv) {
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;
-        sc.vram_ranks = model.experts_vram / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256)
-        sc.host_ranks = model.experts_host / std::max(1, model.cfg.n_layers);
-        sc.tier = model.experts_host ? "B" : "A";
+        const int tot_vram = model.experts_vram + (use_gpu2 ? model2.experts_vram : 0);
+        const int tot_host = model.experts_host + (use_gpu2 ? model2.experts_host : 0);
+        const uint64_t tot_eb = model.expert_bytes + (use_gpu2 ? model2.expert_bytes : 0);
+        const uint64_t tot_hb = model.expert_host_bytes + (use_gpu2 ? model2.expert_host_bytes : 0);
+        sc.vram_ranks = tot_vram / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256)
+        sc.host_ranks = tot_host / std::max(1, model.cfg.n_layers);
+        sc.tier = tot_host ? "B" : "A";
         {   // expected expert bytes the kernels read from pinned host memory per decoded token: top_k experts x layers x (host share) x mean slab
-            const double share = model.expert_bytes ? static_cast<double>(model.expert_host_bytes) / static_cast<double>(model.expert_bytes) : 0.0;
-            const double mean_slab = model.expert_bytes ? static_cast<double>(model.expert_bytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
+            const double share = tot_eb ? static_cast<double>(tot_hb) / static_cast<double>(tot_eb) : 0.0;
+            const double mean_slab = tot_eb ? static_cast<double>(tot_eb) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
             sc.h2d_mb_per_tok = share * model.cfg.top_k * model.cfg.n_layers * mean_slab / 1048576.0;
-            char xb[160];
-            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
+            char xb[224];
+            if (use_gpu2)
+                std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d gpu2=%d split_layer=%d", tot_vram, tot_host, model.h_embed ? 1 : 0, o.gpu2, split_layer);
+            else
+                std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", tot_vram, tot_host, model.h_embed ? 1 : 0);
             sc.extra_info = xb;
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);

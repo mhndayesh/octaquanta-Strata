@@ -1732,7 +1732,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
     const bool use_graph = eng_.window_ok(K + 1);
-    const bool use_eager = !use_graph && gpu::rdna23_mtp_on(eng_.opt.device) && eng_.eager_spec_ok(K + 1);
+    const bool use_eager = !use_graph && (gpu::rdna23_mtp_on(eng_.opt.device) || eng_.has_stage1()) && eng_.eager_spec_ok(K + 1);
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);

@@ -65,6 +65,8 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     experts.assign(n, ExpertDesc{});
     std::vector<uint64_t> file_off(n);   // offset inside Section 4
     uint64_t total = 0;
+    uint64_t stage_total = 0;
+    int owned_count = 0;
     for (int il = 0; il < cfg.n_layers; ++il)
         for (int eid = 0; eid < cfg.n_exp; ++eid) {
             const auto& en = f.expert(il, eid);
@@ -78,36 +80,44 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             experts[k] = d;
             file_off[k] = en.body_offset;
             total += en.body_bytes;
-            min_code = std::min({min_code, d.gu_code, d.dn_code});
-            has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
+            if (has_layer(il)) {
+                stage_total += en.body_bytes;
+                ++owned_count;
+                min_code = std::min({min_code, d.gu_code, d.dn_code});
+                has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
+            }
         }
     if (total != f.section_bytes(4)) { err = "expert bytes do not add up to Section 4"; return false; }
 
-    // ---- which experts go to the card: the hottest ones that fit the budget
-    uint64_t budget = plan.vram_frac >= 0.0 ? static_cast<uint64_t>(plan.vram_frac * static_cast<double>(total)) : plan.vram_budget;
-    if (budget > total) budget = total;
+    // ---- which owned experts go to the card: the hottest ones that fit the budget
+    uint64_t budget = plan.vram_frac >= 0.0 ? static_cast<uint64_t>(plan.vram_frac * static_cast<double>(stage_total)) : plan.vram_budget;
+    if (budget > stage_total) budget = stage_total;
     std::vector<uint32_t> order = plan.order;
     if (order.size() != n) { order.resize(n); std::iota(order.begin(), order.end(), 0u); }
     expert_in_vram.assign(n, 0);
     uint64_t vram_bytes = 0;
-    if (budget >= total) {
-        std::fill(expert_in_vram.begin(), expert_in_vram.end(), 1);
-        vram_bytes = total;
+    if (budget >= stage_total) {
+        for (size_t k = 0; k < n; ++k)
+            if (has_layer(static_cast<int>(k / cfg.n_exp))) expert_in_vram[k] = 1;
+        vram_bytes = stage_total;
     } else {
         for (uint32_t k : order) {
+            if (!has_layer(static_cast<int>(k / cfg.n_exp))) continue;
             const uint64_t b = experts[k].body_bytes;
             if (vram_bytes + b > budget) break;
             expert_in_vram[k] = 1;
             vram_bytes += b;
         }
     }
-    const uint64_t host_bytes = total - vram_bytes;
+    const uint64_t host_bytes = stage_total - vram_bytes;
 
     // ---- pool and pinned block; placement in file order so that neighbouring slabs of one kind are contiguous in the pool
-    std::vector<uint32_t> by_file(n);
-    std::iota(by_file.begin(), by_file.end(), 0u);
+    std::vector<uint32_t> by_file;
+    by_file.reserve(static_cast<size_t>(owned_count));
+    for (size_t k = 0; k < n; ++k)
+        if (has_layer(static_cast<int>(k / cfg.n_exp))) by_file.push_back(static_cast<uint32_t>(k));
     std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
-    std::vector<uint64_t> pos(n);   // offset inside the pool (VRAM or host) the slab goes to
+    std::vector<uint64_t> pos(n, 0);   // offset inside the pool (VRAM or host) the slab goes to
     {
         uint64_t pv = 0, ph = 0;
         for (uint32_t k : by_file) {
@@ -171,12 +181,13 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     uint8_t* stage = static_cast<uint8_t*>(st);
     const uint64_t base = f.section_offset(4);
     size_t i = 0;
+    const size_t n_own = by_file.size();
     bool ok = true;
-    while (i < n && ok) {
+    while (i < n_own && ok) {
         const uint64_t w0 = file_off[by_file[i]];
         size_t j = i;
         uint64_t w1 = w0;
-        while (j < n && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += experts[by_file[j]].body_bytes; ++j; }
+        while (j < n_own && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += experts[by_file[j]].body_bytes; ++j; }
         if (j == i) { err = "slab larger than the staging window"; ok = false; break; }
         if (!f.reader().read_at(base + w0, stage, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
         // consecutive VRAM slabs of the window are one contiguous copy
@@ -201,10 +212,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (!ok) return false;
 
     // ---- tables
-    std::vector<const uint8_t*> slabs(n);
-    rdna23_host_slabs.resize(n);
-    rdna23_vram_slabs.resize(n);
+    std::vector<const uint8_t*> slabs(n, nullptr);
+    rdna23_host_slabs.assign(n, nullptr);
+    rdna23_vram_slabs.assign(n, nullptr);
     for (size_t k = 0; k < n; ++k) {
+        if (!has_layer(static_cast<int>(k / cfg.n_exp))) continue;
         slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
         rdna23_host_slabs[k] = expert_in_vram[k] ? nullptr : (h_sec4_ + pos[k]);
         rdna23_vram_slabs[k] = expert_in_vram[k] ? (sec4_ + pos[k]) : nullptr;
@@ -216,11 +228,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
     d_slab_ptrs = slab_tab_;
     d_sec4 = sec4_ ? sec4_ : h_dev;   // kernels address slabs through slab_ptrs; this only has to be non-null
-    expert_bytes = total;
+    expert_bytes = stage_total;
     expert_vram_bytes = vram_bytes;
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
-    experts_host = static_cast<int>(n) - experts_vram;
+    experts_host = owned_count - experts_vram;
     if (!sync_rdna23_slab_split(err)) return false;
     cudaDeviceSynchronize();
     load_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

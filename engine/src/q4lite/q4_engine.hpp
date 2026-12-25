@@ -109,7 +109,11 @@ public:
     bool forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
     bool spec_commit(int n_keep, std::string& err);
     bool eager_spec_ok(int N) const;
-    int host_experts() const { return m_ ? m_->experts_host : 0; }
+    bool attach_stage1(std::unique_ptr<Q4Engine> s1, std::string& err);
+    bool has_stage1() const { return stage1_ != nullptr; }
+    bool forward_from_h(const float* h_host_in, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    bool forward_spec_from_h(const float* h_host_in, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
+    int host_experts() const { return m_ ? (m_->experts_host + (stage1_ && stage1_->m_ ? stage1_->m_->experts_host : 0)) : 0; }
     // ---- graph-based speculative window (the mixers' window-graph interface, q4_mixers.hpp).  spec_launch enqueues, WITHOUT a host sync: the ids / PLE rows H2D, the verify
     // graph of size N (embed -> 40 layers -> head -> device argmax -> device accept) and the commit graph (mixer state, PLE conv history of the first `keep` rows).  The
     // results stay on the device (spec_dev()): argmax of every row, `keep` = 1 + the accepted drafts, the streams of the window rows.  After the host has read `keep`
@@ -165,6 +169,11 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
+    std::unique_ptr<Q4Engine> stage1_;
+    float* h_pipe_buf_ = nullptr;
+    size_t h_pipe_cap_ = 0;
+    const float* h_pipe_in_ = nullptr;
+    bool in_stage0_ = false;
     GpuModel* m_ = nullptr;
     int pos_ = 0;
     std::map<std::string, std::vector<float>> cap_;
