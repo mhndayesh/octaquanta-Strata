@@ -198,7 +198,7 @@ void moe_routed_rdna23(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int
         if (tc_code_lists) {
             gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
             if (host_code_ntiles) {
-                for (int i = 0; i < 18; ++i) ms.gw.h_code_ntiles[i] = host_code_ntiles[i];
+                for (int i = 0; i < 32; ++i) ms.gw.h_code_ntiles[i] = host_code_ntiles[i];
             }
         } else {
             gpu::grouped_tc_route(ms.gw, d_idx, P, s);
@@ -1576,7 +1576,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     struct StageChunk {
                         int slot = 0;
                         int active_tiles = -1;
-                        int h_cnt[22]{};
+                        int h_cnt[32]{};
                         std::vector<int> exps;
                         std::vector<size_t> offs;
                     };
@@ -1607,16 +1607,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     static const int force_tc_tn = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
                     const int avg_p = P / std::max(1, c.n_exp);
                     const int pred_tn = rdna2_pf ? 32 : ((force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : avg_p >= 40 ? 64 : avg_p >= 12 ? 32 : 16);
-                    auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[18]) -> int {
-                        for (int i = 0; i < 22; ++i) out_c[i] = 0;
+                    auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[32]) -> int {
+                        for (int i = 0; i < 32; ++i) out_c[i] = 0;
                         int tot_tiles = 0;
                         for (int eid = 0; eid < c.n_exp; ++eid) {
                             if (exp_cnt_h[eid] == 0 || !sp_arr[eid]) continue;
                             const int tiles = (exp_cnt_h[eid] + pred_tn - 1) / pred_tn;
                             tot_tiles += tiles;
                             const ExpertDesc& ed = m_->experts[lb + eid];
-                            if (ed.gu_code >= 1 && ed.gu_code <= 10) out_c[ed.gu_code] += tiles;
-                            if (ed.dn_code >= 1 && ed.dn_code <= 10) out_c[11 + ed.dn_code] += tiles;
+                            if (ed.gu_code >= 1 && ed.gu_code <= 13) out_c[ed.gu_code] += tiles;
+                            if (ed.dn_code >= 1 && ed.dn_code <= 13) out_c[16 + ed.dn_code] += tiles;
                         }
                         return tot_tiles;
                     };
@@ -1631,7 +1631,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     }
 
                     if (vram_hits > 0) {
-                        int pass0_cnt[22];
+                        int pass0_cnt[32];
                         const int pass0_active = want_cnt ? fill_cnt(m_->rdna23_vram_slabs.data() + lb, pass0_cnt) : -1;
                         moe_routed_rdna23(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, m_->d_vram_slab_ptrs, rdna2_pf, use_tc_lists, true,
                                    use_tc_lists ? pass0_cnt : nullptr, pass0_active);

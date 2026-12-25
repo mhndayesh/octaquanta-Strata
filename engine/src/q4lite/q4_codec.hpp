@@ -450,6 +450,20 @@ inline void build_e8p12_codebook(uint8_t out_cb[2048], uint8_t out_par[256]) {
     }
 }
 
+struct E8P12Tables {
+    uint8_t cb[2048];
+    uint8_t par[256];
+};
+
+inline const E8P12Tables& e8p12_tables() {
+    static const E8P12Tables tab = []() {
+        E8P12Tables t{};
+        build_e8p12_codebook(t.cb, t.par);
+        return t;
+    }();
+    return tab;
+}
+
 Q4_HD inline uint32_t qtip_hash_u(uint32_t u) {
     uint32_t h = u * 0x9E3779B1u;
     h ^= (h >> 16);

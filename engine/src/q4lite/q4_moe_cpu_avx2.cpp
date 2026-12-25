@@ -141,21 +141,18 @@ static void unpack_sb_transposed(int code, const uint8_t* pl, const Rdna23Tables
         }
         break;
     case 11: {
-        static uint8_t s_cb12[2048];
-        static uint8_t s_par12[256];
-        static bool s_init12 = false;
-        if (!s_init12) { build_e8p12_codebook(s_cb12, s_par12); s_init12 = true; }
+        const E8P12Tables& t12 = e8p12_tables();
         for (int l = 0; l < 32; ++l) {
             const int idx = pl[2 * l];
             const uint8_t flags = pl[2 * l + 1];
             const uint32_t sg7 = flags & 0x7Fu;
             uint32_t pc = 0;
             for (int b = 0; b < 7; ++b) pc += (sg7 >> b) & 1u;
-            const uint32_t bit7 = (pc ^ static_cast<uint32_t>(s_par12[idx])) & 1u;
+            const uint32_t bit7 = (pc ^ static_cast<uint32_t>(t12.par[idx])) & 1u;
             const uint32_t sg = sg7 | (bit7 << 7);
             const int shift = (flags & 0x80u) ? -1 : 1;
             for (int j = 0; j < 8; ++j) {
-                const int m2 = 2 * static_cast<int>(s_cb12[idx * 8 + j]);
+                const int m2 = 2 * static_cast<int>(t12.cb[idx * 8 + j]);
                 qt[j][l] = (((sg >> j) & 1u) ? -m2 : m2) + shift;
             }
         }

@@ -755,7 +755,7 @@ __global__ void __launch_bounds__(256) k_route_rdna23(const int* __restrict__ id
         const ExpertDesc d = (tid < E && active) ? desc[layer_base + tid] : ExpertDesc{};
         const int gc = active ? d.gu_code : 0;
         const int dc = active ? d.dn_code : 0;
-        for (int c = 1; c <= 10; ++c) {
+        for (int c = 1; c <= 13; ++c) {
             int g_tot = 0;
             const int g_off = scan256_excl(gc == c ? my_tiles : 0, wsum, g_tot);
             if (tid == 0) code_ntiles[c] = g_tot;
@@ -767,17 +767,17 @@ __global__ void __launch_bounds__(256) k_route_rdna23(const int* __restrict__ id
             }
             int d_tot = 0;
             const int d_off = scan256_excl(dc == c ? my_tiles : 0, wsum, d_tot);
-            if (tid == 0) code_ntiles[11 + c] = d_tot;
+            if (tid == 0) code_ntiles[16 + c] = d_tot;
             if (dc == c) {
                 for (int j = 0; j < my_tiles; ++j) {
-                    code_tile_e[(11 + c) * code_stride + d_off + j] = tid;
-                    code_tile_j[(11 + c) * code_stride + d_off + j] = j;
+                    code_tile_e[(16 + c) * code_stride + d_off + j] = tid;
+                    code_tile_j[(16 + c) * code_stride + d_off + j] = j;
                 }
             }
         }
         if (tid == 0) {
             code_ntiles[0] = 0;
-            code_ntiles[11] = 0;
+            code_ntiles[16] = 0;
         }
     }
     __syncthreads();
@@ -2034,6 +2034,9 @@ void tc_codes(const TcArgs& a) {
     if (a.mask & (1u << 8)) tc_run<DN, MODE, TN, 8>(a);
     if (a.mask & (1u << 9)) tc_run<DN, MODE, TN, 9>(a);
     if (a.mask & (1u << 10)) tc_run<DN, MODE, TN, 10>(a);
+    if (a.mask & (1u << 11)) tc_run<DN, MODE, TN, 11>(a);
+    if (a.mask & (1u << 12)) tc_run<DN, MODE, TN, 12>(a);
+    if (a.mask & (1u << 13)) tc_run<DN, MODE, TN, 13>(a);
 }
 template <bool DN, int MODE>
 void tc_tn(const TcArgs& a) {
@@ -2806,9 +2809,9 @@ void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* des
     }
     if (!w.code_tile_e) {
         const int cs = w.max_tiles;
-        bool ok = cudaMalloc(&w.code_tile_e, static_cast<size_t>(22) * cs * sizeof(int)) == cudaSuccess &&
-                  cudaMalloc(&w.code_tile_j, static_cast<size_t>(22) * cs * sizeof(int)) == cudaSuccess &&
-                  cudaMalloc(&w.code_ntiles, 22 * sizeof(int)) == cudaSuccess;
+        bool ok = cudaMalloc(&w.code_tile_e, static_cast<size_t>(32) * cs * sizeof(int)) == cudaSuccess &&
+                  cudaMalloc(&w.code_tile_j, static_cast<size_t>(32) * cs * sizeof(int)) == cudaSuccess &&
+                  cudaMalloc(&w.code_ntiles, 32 * sizeof(int)) == cudaSuccess;
         if (!ok) {
             cudaFree(w.code_tile_e); cudaFree(w.code_tile_j); cudaFree(w.code_ntiles);
             w.code_tile_e = w.code_tile_j = w.code_ntiles = nullptr;
@@ -2818,7 +2821,7 @@ void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* des
         w.code_stride = cs;
     }
     w.use_code_lists = true;
-    for (int i = 0; i < 22; ++i) w.h_code_ntiles[i] = -1;
+    for (int i = 0; i < 32; ++i) w.h_code_ntiles[i] = -1;
     k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles,
                                      w.code_tile_e, w.code_tile_j, w.code_stride, w.code_ntiles, w.tn);
 }

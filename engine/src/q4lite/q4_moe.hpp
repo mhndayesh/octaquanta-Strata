@@ -97,7 +97,11 @@ struct GroupWork {
     int *code_tile_e = nullptr, *code_tile_j = nullptr, *code_ntiles = nullptr;
     int code_stride = 0;
     bool use_code_lists = false;
-    int h_code_ntiles[22] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    static constexpr int kCodeListHalf = 16;
+    int h_code_ntiles[32] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    };
 };
 bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp);
 void grouped_free(GroupWork& w);

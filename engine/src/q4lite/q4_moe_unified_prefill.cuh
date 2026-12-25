@@ -79,6 +79,9 @@ inline size_t unified_tc8_smem_for_mask(unsigned mask, int ns, int tn) {
     chk(8, tc8_smem_bytes<8>(ns, tn));
     chk(9, tc8_smem_bytes<9>(ns, tn));
     chk(10, tc8_smem_bytes<10>(ns, tn));
+    chk(11, tc8_smem_bytes<11>(ns, tn));
+    chk(12, tc8_smem_bytes<12>(ns, tn));
+    chk(13, tc8_smem_bytes<13>(ns, tn));
     return sm;
 }
 
@@ -128,6 +131,9 @@ k_tc8_unified(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ d
     case 8: tc8_body_ni<8, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     case 9: tc8_body_ni<9, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     case 10: tc8_body_ni<10, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
+    case 11: tc8_body_ni<11, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
+    case 12: tc8_body_ni<12, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
+    case 13: tc8_body_ni<13, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     default: break;
     }
 #endif
