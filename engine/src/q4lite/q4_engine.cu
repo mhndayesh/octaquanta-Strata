@@ -893,8 +893,8 @@ void Q4Engine::reset() {
     I.hint.clear();
     if (I.spec_off_inited) I.spec_off.ple_cancel_batch(I.ple);
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
-    if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
     cudaStreamSynchronize(I.s);
+    if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
     if (stage1_) stage1_->reset();
 }
 
