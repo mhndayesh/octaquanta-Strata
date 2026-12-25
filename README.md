@@ -1,3 +1,39 @@
+# OctaQuanta (`ODCE8`) — Strata Fork
+
+> **Status: Experimental** — Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) adding native **OctaQuanta (`ODCE8`)** 2-bit / 3-bit E8 Voronoi lattice quantization (`codes 9 & 10`), Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, and Windows-safe 2-GPU whole-layer pipelining.
+
+## All-Stack Support
+
+Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI workflow: [`.github/workflows/q4lite-odce8-ci.yml`](.github/workflows/q4lite-odce8-ci.yml)
+
+| Backend | Target Hardware | ODCE8 Status |
+| --- | --- | --- |
+| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–K `PASS`, full 16-prompt benchmarks) |
+| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9 & 10` wired) |
+| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9 & 10` + SYCL `odce8_rht` / `odce8_moe_act`) |
+| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (exact E8 decoders + `q4m_odce8_rht` / `q4m_odce8_moe_act`) |
+| **x86-64 CPU Offload** | AVX2 / AVX-512 SpecMoEOff++ | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00`) |
+
+## Verified Speeds (Dual 16 GB RX 9070 XT, Windows ROCm)
+
+- **Prefill** = reading your prompt (`pp512`, tok/s) · **Decode** = typing the answer (`tg128` / `avg16`, tok/s)
+- All runs pass **16/16 (0 loops)** with bit-exact 5-bit hot-expert VRAM caching (`STRATA_ODCE8_HOT_BITS=5` default).
+
+| Model | GPUs | Mode | Prefill (`pp512`) | Decode (`tg128` / `avg16`) |
+| --- | --- | --- | ---: | ---: |
+| `v3c_mixed_2b3b` (`OQ2_3_Compact`) | 1 GPU | `hot5` + `MTP(2) Q4-MALL` | **1,824 t/s** | **121.4 / 128.2 t/s** (153.1 peak) |
+| `v2_int8` (`OQ3_HQ`) | 2 GPUs (`split=24`) | `hot5` + `MTP(2) Q4-MALL` | **1,760 t/s** | **105.3 / 109.0 t/s** (116.4 peak) |
+| `v2_int8` (`OQ3_HQ`) | 2 GPUs (`split=24`) | `hot5` plain | **1,783 t/s** | **76.5 / 76.5 t/s** |
+| `v2_int8` (`OQ3_HQ`) | 1 GPU | `gdn_s4` trunk (`10,240/0` VRAM) | **1,801 t/s** | **84.9 / 86.6 t/s** |
+
+## Companion Repositories
+
+- **Quantization & Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta)
+- **`llama.cpp` Fork (GGUF + Prebuilt Releases):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
+- **Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
