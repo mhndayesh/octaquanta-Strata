@@ -46,6 +46,7 @@ const uint32_t* moe_e8p_table_dev(int device = -1);
 // y = x @ H128 per 128-block (the float-activation form of the experts' input).  x, y: [M, K] float, K % 128 == 0.
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 // ODCE8 matrix-free Kronecker Hadamard transform (signs[dim] in {-1,+1}, dim=2048 or 512).
+void odce8_3b_predecode_i8(const uint8_t* wbase, int rows, int K, int8_t* out_q, cudaStream_t s);
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s);
 // ODCE8 fused forward RHT + Q8_1 quantization (eliminates global FP32 x_rht round-trip + separate quant_q8 launch).
 void odce8_rht_q8(const float* x, const int8_t* signs, Q8Blk* out, int N, int dim, cudaStream_t s);
@@ -61,13 +62,13 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 
 // gu[p][r] = W_gu(row r) . act[token(p)], r < 2I.  act: float [N, D] or Q8Blk [N, D/64] (act_q8).
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
-            const uint8_t* const* slab_ptrs = nullptr);
+            const uint8_t* const* slab_ptrs = nullptr, const int8_t* const* odce8_hot = nullptr);
 // a[p] = FWHT-128( swiglu(gu[p][e], gu[p][I+e]) / S_xd[e] ), out float [P, I] or Q8Blk [P, I/64] (out_q8).  lim <= 0: plain silu(g) * u (Qwen4); lim > 0: Ling's clamped forms.
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr);
 // ye[p][r] = W_dn(row r) . act[p], r < D.
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
-            const uint8_t* const* slab_ptrs = nullptr);
+            const uint8_t* const* slab_ptrs = nullptr, const int8_t* const* odce8_hot = nullptr);
 
 // One token, top_k == 8, I == 512 (or 128 * k up to 1024), D % 256 == 0: the three stages in one persistent kernel.  gu: scratch [top_k][2I] floats, ye: [top_k][D], ctr: 32 zeroed ints (self-resetting).
 bool moe_experts_fused_ok(int top_k, int D, int I);
@@ -93,13 +94,13 @@ bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp);
 void grouped_free(GroupWork& w);
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s);   // idx[p] in [0, n_exp)
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
-                cudaStream_t s);
+                cudaStream_t s, const int8_t* const* odce8_hot = nullptr);
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
-                cudaStream_t s);
+                cudaStream_t s, const int8_t* const* odce8_hot = nullptr);
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
-                   cudaStream_t s);
+                   cudaStream_t s, const int8_t* const* odce8_hot = nullptr);
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
-                   cudaStream_t s);
+                   cudaStream_t s, const int8_t* const* odce8_hot = nullptr);
 
 // STRATA_RDNA23: RDNA2 (gfx1031) 0-ULP LDS-tiled TN=32 grouped experts & compacted per-code TC routing
 void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);

@@ -693,6 +693,7 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!model.build_odce8_hot_cache(plan.order, reserve, err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }

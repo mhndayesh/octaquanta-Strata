@@ -165,7 +165,12 @@ public:
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     bool build_bw_vhead(uint64_t keep_free, std::string& err);
+    bool build_odce8_hot_cache(const std::vector<uint32_t>& hot_order, uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
+    uint64_t odce8_hot_bytes = 0;
+    int odce8_hot_experts = 0;
+    const int8_t* const* d_odce8_hot_gu = nullptr;
+    const int8_t* const* d_odce8_hot_dn = nullptr;
     gpu::BwVheadBitplane vhead_bp;
     // STRATA_HALO_Q4 fast form: optional Section-2 GPU hot-seed PLE (ple_hot_seed_ids_u32 + ple_hot_seed_q8_0, ~35.65 MB); returns true with ple_seed_rows == 0 if absent
     bool load_ple_hot_seed(const Q4File& f, std::string& err);
@@ -209,6 +214,9 @@ private:
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
     const uint8_t** vram_slab_tab_ = nullptr;
+    int8_t* odce8_hot_buf_ = nullptr;
+    const int8_t** odce8_hot_gu_tab_ = nullptr;
+    const int8_t** odce8_hot_dn_tab_ = nullptr;
     friend struct LoaderImpl;
 };
 

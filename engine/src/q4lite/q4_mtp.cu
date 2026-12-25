@@ -783,7 +783,10 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.device = device;
     I.halo = halo_q4_mode(device);
     I.mtp_bits = 32;
-    if (I.halo) {
+    if (const char* mb = std::getenv("STRATA_Q4_MTP_BITS")) {
+        const int req = std::atoi(mb);
+        if (req == 4 || req == 8 || req == 16 || req == 32) I.mtp_bits = req;
+    } else if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
     } else if (!I.use_q8_trunk) {
@@ -1033,7 +1036,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             return false;
         I.q8_max = qm;
     }
-    if (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) {
+    const bool mtp_q8_env = [] { const char* e = std::getenv("STRATA_Q4_MTP_Q8"); return e && e[0] == '1'; }();
+    if ((I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) || mtp_q8_env || I.mtp_bits == 4 || I.mtp_bits == 8) {
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
     }
@@ -1225,8 +1229,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             } else {
                 gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
             }
-        } else if (halo && head_q4.q4 && head_q4.rows > 0) {
-            // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_q4.rows-1] (2x-4x smaller than S8_K, exact tgt->head distribution, WPR=1 v_dot4)
+        } else if (head_q4.q4 && head_q4.rows > 0) {
+            // GPU-quantized Q4_G64 draft head from tgt->head[0..head_q4.rows-1]
             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
             if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
@@ -1285,8 +1289,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
-    if (!halo || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
-    if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
+    const bool allow_env = [] { const char* e = std::getenv("STRATA_Q4_MTP_HEAD_Q4"); return e && e[0] == '1'; }();
+    const bool want = allow_env || (halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true));
+    if (!want || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
     int eff = rows > 0 ? std::min<int>(rows, c.V) : c.V;
     const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
     if (ov > 0) eff = std::min<int>(ov, c.V);

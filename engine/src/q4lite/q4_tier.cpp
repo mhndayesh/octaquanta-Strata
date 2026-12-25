@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <numeric>
 
 namespace strata::q4lite {
@@ -111,6 +113,43 @@ bool order_from_rank_map(const Q4File& f, std::vector<uint32_t>& order) {
         }
     return true;
 }
+// External STRP v1 profile (81,944 bytes for 40x256): "STRP", u32 ver=1, u32 nl, u32 ne, u32 slots, u32 n_ranked, then n_ranked <u16 il, u16 eid> pairs.
+bool order_from_strp_file(const Q4File& f, const std::string& path, std::vector<uint32_t>& order) {
+    if (path.empty()) return false;
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return false;
+    const std::streamsize sz = ifs.tellg();
+    const int L = f.cfg().n_layers, E = f.cfg().n_exp;
+    const size_t n = static_cast<size_t>(L) * E;
+    const size_t expected_v1 = 24 + n * 4 + n * 4;
+    if (sz != static_cast<std::streamsize>(expected_v1)) return false;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> v(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(v.data()), sz)) return false;
+    if (std::memcmp(v.data(), "STRP", 4) != 0) return false;
+    uint32_t ver = 0, nl = 0, ne = 0, slots = 0, n_ranked = 0;
+    std::memcpy(&ver, v.data() + 4, 4);
+    std::memcpy(&nl, v.data() + 8, 4);
+    std::memcpy(&ne, v.data() + 12, 4);
+    std::memcpy(&slots, v.data() + 16, 4);
+    std::memcpy(&n_ranked, v.data() + 20, 4);
+    if (ver != 1 || nl != static_cast<uint32_t>(L) || ne != static_cast<uint32_t>(E) || slots != n || n_ranked != n) return false;
+    std::vector<uint32_t> tmp(n);
+    std::vector<uint8_t> seen(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t il = 0, eid = 0;
+        std::memcpy(&il, v.data() + 24 + i * 4, 2);
+        std::memcpy(&eid, v.data() + 24 + i * 4 + 2, 2);
+        if (il >= L || eid >= E) return false;
+        const uint32_t k = static_cast<uint32_t>(il) * E + eid;
+        if (seen[k]) return false;
+        seen[k] = 1;
+        tmp[i] = k;
+    }
+    order.swap(tmp);
+    return true;
+}
+
 }  // namespace
 
 bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how) {
@@ -118,6 +157,26 @@ bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string
     const size_t n = static_cast<size_t>(L) * E;
     if (order_from_strp(f, order)) { how = "STRP profile"; return true; }
     if (order_from_rank_map(f, order)) { how = "rank map (STRP profile unusable)"; return true; }
+    if (const char* env_strp = std::getenv("STRATA_STRP_PATH")) {
+        if (env_strp[0] && order_from_strp_file(f, env_strp, order)) {
+            how = std::string("external STRP v1 profile (") + env_strp + ")";
+            return true;
+        }
+    }
+    if (L == 40 && E == 256) {
+        const char* cands[] = {
+            "qwen4_strp_ranks.bin",
+            "../terminal/data/qwen4_strp_ranks.bin",
+            "terminal/data/qwen4_strp_ranks.bin",
+            "C:/projects/Strata-odce8/terminal/data/qwen4_strp_ranks.bin",
+        };
+        for (const char* c : cands) {
+            if (order_from_strp_file(f, c, order)) {
+                how = std::string("external STRP v1 profile (") + c + ")";
+                return true;
+            }
+        }
+    }
     order.resize(n);
     std::iota(order.begin(), order.end(), 0u);
     how = "expert id order (no usable profile)";

@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_moe.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_bw.hpp"
 #include "q4_rdna23.hpp"
@@ -502,11 +503,122 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_odce8_hot_cache(const std::vector<uint32_t>& hot_order, uint64_t keep_free, std::string& err) {
+    if (!odce8_rht || !has_code[9] || experts.empty() || !d_slab_ptrs) return true;
+    const char* env = std::getenv("STRATA_ODCE8_HOT_CACHE_MB");
+    if (env && env[0] == '0' && env[1] == '\0') return true;
+    if (cudaSetDevice(device_) != cudaSuccess) return true;
+
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return true;
+
+    // Conservative safety margin: keep >= max(keep_free, 2048 MiB) free for KV + MTP + scratch
+    const uint64_t margin = std::max<uint64_t>(keep_free, 2048ull << 20);
+    uint64_t budget = 0;
+    if (env && env[0] && std::strcmp(env, "auto") != 0) {
+        const long long mb = std::atoll(env);
+        if (mb <= 0) return true;
+        budget = static_cast<uint64_t>(mb) << 20;
+        if (free_b > margin && budget > free_b - margin) budget = free_b - margin;
+        else if (free_b <= margin) budget = 0;
+    } else {
+        budget = (free_b > margin) ? (free_b - margin) : 0;
+    }
+    const size_t n = experts.size();
+    const size_t gu_bytes = static_cast<size_t>(2) * cfg.I_moe * cfg.D;
+    const size_t dn_bytes = static_cast<size_t>(cfg.D) * cfg.I_moe;
+    const size_t tab_bytes = 2 * n * sizeof(const int8_t*);
+    if (budget < gu_bytes + dn_bytes + tab_bytes) return true;
+    budget -= tab_bytes;
+
+    std::vector<uint32_t> order = hot_order;
+    if (order.size() != n) {
+        order.resize(n);
+        for (size_t i = 0; i < n; ++i) order[i] = static_cast<uint32_t>(i);
+    }
+
+    // Read current device slab pointer table to locate VRAM-resident slabs
+    std::vector<const uint8_t*> h_slabs(n, nullptr);
+    if (cudaMemcpy(h_slabs.data(), d_slab_ptrs, n * sizeof(const uint8_t*), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+
+    struct HotItem { uint32_t k; size_t gu_off; size_t dn_off; bool do_gu; bool do_dn; };
+    std::vector<HotItem> items;
+    uint64_t used = 0;
+    for (uint32_t k : order) {
+        if (k >= n || k >= expert_in_vram.size() || !expert_in_vram[k]) continue;
+        const ExpertDesc& d = experts[k];
+        if (!h_slabs[k]) continue;
+        const bool do_gu = (d.gu_code == 9);
+        const bool do_dn = (d.dn_code == 9);
+        if (!do_gu && !do_dn) continue;
+        const size_t need = (do_gu ? gu_bytes : 0) + (do_dn ? dn_bytes : 0);
+        if (used + need > budget) break;
+        items.push_back({k, do_gu ? static_cast<size_t>(used) : 0, do_dn ? static_cast<size_t>(used + (do_gu ? gu_bytes : 0)) : 0, do_gu, do_dn});
+        used += need;
+    }
+    if (items.empty()) return true;
+
+    if (cudaMalloc(reinterpret_cast<void**>(&odce8_hot_buf_), used) != cudaSuccess) {
+        (void)cudaGetLastError();
+        odce8_hot_buf_ = nullptr;
+        return true;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&odce8_hot_gu_tab_), n * sizeof(const int8_t*)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&odce8_hot_dn_tab_), n * sizeof(const int8_t*)) != cudaSuccess) {
+        if (odce8_hot_buf_) { cudaFree(odce8_hot_buf_); odce8_hot_buf_ = nullptr; }
+        if (odce8_hot_gu_tab_) { cudaFree(const_cast<int8_t**>(odce8_hot_gu_tab_)); odce8_hot_gu_tab_ = nullptr; }
+        if (odce8_hot_dn_tab_) { cudaFree(const_cast<int8_t**>(odce8_hot_dn_tab_)); odce8_hot_dn_tab_ = nullptr; }
+        (void)cudaGetLastError();
+        return true;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<const int8_t*> h_gu(n, nullptr), h_dn(n, nullptr);
+    for (const HotItem& it : items) {
+        const ExpertDesc& d = experts[it.k];
+        const uint8_t* slab = h_slabs[it.k];
+        if (it.do_gu) {
+            int8_t* dst = odce8_hot_buf_ + it.gu_off;
+            gpu::odce8_3b_predecode_i8(slab + 2 * cfg.I_moe, 2 * cfg.I_moe, cfg.D, dst, 0);
+            h_gu[it.k] = dst;
+        }
+        if (it.do_dn) {
+            int8_t* dst = odce8_hot_buf_ + it.dn_off;
+            gpu::odce8_3b_predecode_i8(slab + d.dn_off, cfg.D, cfg.I_moe, dst, 0);
+            h_dn[it.k] = dst;
+        }
+    }
+    cudaError_t ce = cudaMemcpy(const_cast<int8_t**>(odce8_hot_gu_tab_), h_gu.data(), n * sizeof(const int8_t*), cudaMemcpyHostToDevice);
+    if (ce == cudaSuccess) ce = cudaMemcpy(const_cast<int8_t**>(odce8_hot_dn_tab_), h_dn.data(), n * sizeof(const int8_t*), cudaMemcpyHostToDevice);
+    if (ce == cudaSuccess) ce = cudaDeviceSynchronize();
+    if (ce != cudaSuccess) {
+        err = cuda_err(ce, "build_odce8_hot_cache");
+        return false;
+    }
+    d_odce8_hot_gu = odce8_hot_gu_tab_;
+    d_odce8_hot_dn = odce8_hot_dn_tab_;
+    odce8_hot_bytes = used + tab_bytes;
+    odce8_hot_experts = static_cast<int>(items.size());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "q4lite odce8: int8 hot-expert cache active (%d experts, %.1f MiB VRAM, predecoded in %.1f ms)\n",
+                 odce8_hot_experts, odce8_hot_bytes / (1024.0 * 1024.0), ms);
+    return true;
+}
+
 void GpuModel::release() {
     gpu::bw_vhead_release(vhead_bp);
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
+    if (odce8_hot_buf_) { cudaFree(odce8_hot_buf_); odce8_hot_buf_ = nullptr; }
+    if (odce8_hot_gu_tab_) { cudaFree(const_cast<int8_t**>(odce8_hot_gu_tab_)); odce8_hot_gu_tab_ = nullptr; }
+    if (odce8_hot_dn_tab_) { cudaFree(const_cast<int8_t**>(odce8_hot_dn_tab_)); odce8_hot_dn_tab_ = nullptr; }
+    d_odce8_hot_gu = d_odce8_hot_dn = nullptr;
+    odce8_hot_bytes = 0;
+    odce8_hot_experts = 0;
     if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
     d_ple_seed_q8 = nullptr;
     ple_seed_rows = ple_seed_row_bytes = ple_seed_head_dim = 0;

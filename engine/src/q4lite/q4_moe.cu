@@ -263,7 +263,7 @@ __device__ __forceinline__ float qval(uint32_t wp, int j) {
 // rowp[r]: the first superblock of RB rows; act[t]: the activation row of token t (float [K] or Q8Blk [K/64]); only the first ntok tokens are used.  acc[r][t] gets the butterfly-summed row dots.
 template <int C, bool Q8, int RB, int NT, int L = 0>
 __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT],
-                                        const uint64_t* odce8_lut = nullptr) {
+                                        const uint64_t* odce8_lut = nullptr, const int8_t* const* odce8_hot_rows = nullptr) {
     constexpr int SB = sb_bytes(C);
     const int g = lane >> 3, idx0 = lane * 8;
 #pragma unroll
@@ -279,7 +279,18 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
             const uint8_t* blk = rowp[r] + static_cast<size_t>(sb) * SB;
             const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
             eff[r] = D * div255(blk[2 + g]);
-            unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
+            if constexpr (C == 9) {
+                const int8_t* hr = odce8_hot_rows ? odce8_hot_rows[r] : nullptr;
+                if (hr) {
+                    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(hr + static_cast<size_t>(sb) * 256 + idx0);
+                    w0[r] = q32[0];
+                    w1[r] = q32[1];
+                } else {
+                    unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
+                }
+            } else {
+                unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
+            }
         }
         if constexpr (!Q8) {
             float q[RB][8];
@@ -335,7 +346,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 template <bool DN, bool Q8, int L = 0>
 __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p,
-                                              const uint64_t* __restrict__ odce8_lut = nullptr) {
+                                              const uint64_t* __restrict__ odce8_lut = nullptr, const int8_t* const* __restrict__ odce8_hot = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int e = layer_base + idx[p];
@@ -346,17 +357,23 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
     const size_t a_off = DN ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
     const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int8_t* hbase = (odce8_hot && code == 9) ? odce8_hot[e] : nullptr;
     const int row0 = (blockIdx.x * 4 + warp) * kRB;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
         const int nsb = K >> 8;
         const uint8_t* rp[kRB];
+        const int8_t* hrp[kRB];
 #pragma unroll
-        for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+        for (int r = 0; r < kRB; ++r) {
+            const int rr = min(row0 + r, rows - 1);
+            rp[r] = wbase + static_cast<size_t>(rr) * nsb * sb_bytes(C);
+            hrp[r] = hbase ? (hbase + static_cast<size_t>(rr) * K) : nullptr;
+        }
         float acc[kRB][1];
         const void* ap[1] = {a};
-        row_dot<C, Q8, kRB, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc, odce8_lut);
+        row_dot<C, Q8, kRB, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc, odce8_lut, hbase ? hrp : nullptr);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kRB; ++r)
@@ -544,7 +561,8 @@ template <bool DN, bool Q8 = false, int L = 0>
 __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
-                                                 float* __restrict__ out, const uint32_t* __restrict__ e8p, const uint64_t* __restrict__ odce8_lut = nullptr) {
+                                                 float* __restrict__ out, const uint32_t* __restrict__ e8p, const uint64_t* __restrict__ odce8_lut = nullptr,
+                                                 const int8_t* const* __restrict__ odce8_hot = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
@@ -567,16 +585,22 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
     }
     const int code = DN ? d.dn_code : d.gu_code;
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int8_t* hbase = (odce8_hot && code == 9) ? odce8_hot[e_glob] : nullptr;
     const int row0 = (blockIdx.x * 4 + warp) * kGRB;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
         const int nsb = K >> 8;
         const uint8_t* rp[kGRB];
+        const int8_t* hrp[kGRB];
 #pragma unroll
-        for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+        for (int r = 0; r < kGRB; ++r) {
+            const int rr = min(row0 + r, rows - 1);
+            rp[r] = wbase + static_cast<size_t>(rr) * nsb * sb_bytes(C);
+            hrp[r] = hbase ? (hbase + static_cast<size_t>(rr) * K) : nullptr;
+        }
         float acc[kGRB][kGNT];
-        row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc, odce8_lut);
+        row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc, odce8_lut, hbase ? hrp : nullptr);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kGRB; ++r)
@@ -1649,13 +1673,33 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
     }
 }
 
+__global__ void k_odce8_3b_predecode_i8(const uint8_t* __restrict__ wbase, int nsb, int total_sb, int8_t* __restrict__ out_q) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_id >= total_sb) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* blk = wbase + static_cast<size_t>(warp_id) * sb_bytes(9);
+    const uint8_t* p3 = blk + 6 + 3 * lane;
+    uint32_t w0 = 0, w1 = 0;
+    odce8_decode_3bytes_i8(p3[0], p3[1], p3[2], w0, w1);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(out_q + static_cast<size_t>(warp_id) * 256 + lane * 8);
+    dst[0] = w0;
+    dst[1] = w1;
+}
+
+void odce8_3b_predecode_i8(const uint8_t* wbase, int rows, int K, int8_t* out_q, cudaStream_t s) {
+    const int nsb = K >> 8;
+    const int total_sb = rows * nsb;
+    const int blocks = (total_sb + 7) / 8;
+    k_odce8_3b_predecode_i8<<<blocks, 256, 0, s>>>(wbase, nsb, total_sb, out_q);
+}
+
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
-            const uint8_t* const* slab_ptrs) {
+            const uint8_t* const* slab_ptrs, const int8_t* const* odce8_hot) {
     (void)E;
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     const uint64_t* olut = odce8_2b_lut_dev();
-    if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut);
-    else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut);
+    if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut, odce8_hot);
+    else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut, odce8_hot);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
@@ -1665,12 +1709,12 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 }
 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
-            const uint8_t* const* slab_ptrs) {
+            const uint8_t* const* slab_ptrs, const int8_t* const* odce8_hot) {
     (void)E;
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     const uint64_t* olut = odce8_2b_lut_dev();
-    if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut);
-    else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut);
+    if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut, odce8_hot);
+    else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut, odce8_hot);
 }
 
 bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (I % 128) == 0 && (D & 255) == 0 && (I & 255) == 0; }
@@ -1753,7 +1797,7 @@ void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
 }
 
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
-                cudaStream_t s) {
+                cudaStream_t s, const int8_t* const* odce8_hot) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)
@@ -1765,11 +1809,11 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev());
+    (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev(), odce8_hot);
 }
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
-                cudaStream_t s) {
+                cudaStream_t s, const int8_t* const* odce8_hot) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)
@@ -1781,21 +1825,21 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev());
+    (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev(), odce8_hot);
 }
 
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
-                   cudaStream_t s) {
+                   cudaStream_t s, const int8_t* const* odce8_hot) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    (lut_mode() != 0 ? k_grouped<false, true, 1> : k_grouped<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev());
+    (lut_mode() != 0 ? k_grouped<false, true, 1> : k_grouped<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev(), odce8_hot);
 }
 
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
-                   cudaStream_t s) {
+                   cudaStream_t s, const int8_t* const* odce8_hot) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    (lut_mode() != 0 ? k_grouped<true, true, 1> : k_grouped<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev());
+    (lut_mode() != 0 ? k_grouped<true, true, 1> : k_grouped<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev(), odce8_hot);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side of the tensor-core grouped kernels
