@@ -145,7 +145,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         if (d_xr_q8 && d_act_q8) {
-            gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
+            if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
             gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
             run_act(d_act_q8, true);
             gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
@@ -155,8 +155,8 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
             gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
         }
     } else if (d_xr_q8 && d_act_q8) {
-        // Blackwell FAST mode (Defect B1 fix): 72-byte Q8Blk __dp4a path for routed MoE decode
-        gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
+        // Blackwell FAST mode (Defect B1 fix) or ODCE8 fused RHT-Q8: 72-byte Q8Blk __dp4a path for routed MoE decode
+        if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs);
         run_act(d_act_q8, true);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs);
@@ -304,6 +304,7 @@ struct Q4Engine::Impl {
     std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets;
     // Blackwell sm_120 runtime state (all null/inactive when STRATA_BW_Q4=0)
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
+    gpu::Q8Blk *odce8_q8x = nullptr, *odce8_q8a = nullptr;
     gpu::BwVheadScratch vhead_sc;
     gpu::BwMoeLru lru;
     bool lru_tried = false;
@@ -604,6 +605,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     }
     if (model.odce8_rht) {
         if (!dalloc(&I.x_rht, M * D, "x_rht", err)) return false;
+        const size_t oq8_m = std::min<size_t>(M, 16);
+        if (!dalloc(&I.odce8_q8x, oq8_m * (D / 64), "odce8 q8x", err) ||
+            !dalloc(&I.odce8_q8a, oq8_m * c.top_k * (c.I_moe / 64), "odce8 q8a", err)) return false;
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, bw::enabled(opt.device) ? 64 : 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
 #if !defined(STRATA_USE_HIP)
@@ -750,6 +754,8 @@ void Q4Engine::destroy() {
         if (I.slots[k].hist && I.slots[k].hist != I.ple_hist) cudaFree(I.slots[k].hist);
     }
     if (I.xr_q8) { cudaFree(I.xr_q8); I.xr_q8 = nullptr; }
+    if (I.odce8_q8x) { cudaFree(I.odce8_q8x); I.odce8_q8x = nullptr; }
+    if (I.odce8_q8a) { cudaFree(I.odce8_q8a); I.odce8_q8a = nullptr; }
     if (I.act_q8) { cudaFree(I.act_q8); I.act_q8 = nullptr; }
     gpu::bw_vhead_scratch_free(I.vhead_sc);
     I.lru.destroy();
@@ -1652,8 +1658,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 if (m_->odce8_rht) {
-                    gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
-                    moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, false);
+                    static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return e && e[0] == '1'; }();
+                    if (odce8_act_q8 && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
+                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                        moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
+                    } else {
+                        gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+                        moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, false);
+                    }
                 } else {
                     moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready);
                 }

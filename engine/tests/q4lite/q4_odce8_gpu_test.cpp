@@ -314,6 +314,51 @@ static bool test_moe_act_and_merge() {
     return y_err < 1e-3f && h_err < 1e-3f;
 }
 
+static bool test_rht_q8_and_lut() {
+    const uint64_t* lut = odce8_2b_lut_dev(0);
+    std::printf("[Test E1 odce8_2b_lut_dev] ptr=%s\n", lut ? "OK" : "NULL");
+    if (!lut) return false;
+
+    const int N = 4, dim = 2048;
+    std::vector<float> h_x(static_cast<size_t>(N) * dim);
+    std::vector<int8_t> h_s(dim);
+    for (auto& v : h_x) v = randf(2.0f);
+    for (auto& s : h_s) s = (xorshift32() & 1u) ? 1 : -1;
+
+    float *d_x = nullptr, *d_y = nullptr;
+    int8_t* d_s = nullptr;
+    Q8Blk *d_ref = nullptr, *d_got = nullptr;
+    const size_t nblk = static_cast<size_t>(N) * (dim / 64);
+    check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc rhtq8 x");
+    check_cu(cudaMalloc(&d_y, h_x.size() * sizeof(float)), "malloc rhtq8 y");
+    check_cu(cudaMalloc(&d_s, dim), "malloc rhtq8 s");
+    check_cu(cudaMalloc(&d_ref, nblk * sizeof(Q8Blk)), "malloc rhtq8 ref");
+    check_cu(cudaMalloc(&d_got, nblk * sizeof(Q8Blk)), "malloc rhtq8 got");
+    check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D rhtq8 x");
+    check_cu(cudaMemcpy(d_s, h_s.data(), dim, cudaMemcpyHostToDevice), "H2D rhtq8 s");
+
+    odce8_rht(d_x, d_s, d_y, N, dim, 0, 0);
+    strata::q4lite::gpu::quant_q8(d_y, d_ref, N, dim, false, 0);
+    odce8_rht_q8(d_x, d_s, d_got, N, dim, 0);
+    if (!check_cu(cudaDeviceSynchronize(), "sync rht_q8")) return false;
+
+    std::vector<Q8Blk> h_ref(nblk), h_got(nblk);
+    check_cu(cudaMemcpy(h_ref.data(), d_ref, nblk * sizeof(Q8Blk), cudaMemcpyDeviceToHost), "D2H rhtq8 ref");
+    check_cu(cudaMemcpy(h_got.data(), d_got, nblk * sizeof(Q8Blk), cudaMemcpyDeviceToHost), "D2H rhtq8 got");
+    int max_qi = 0;
+    float max_d = 0.0f;
+    for (size_t b = 0; b < nblk; ++b) {
+        max_d = std::fmax(max_d, std::fabs(h_ref[b].d - h_got[b].d));
+        for (int i = 0; i < 64; ++i) {
+            const int d = std::abs(static_cast<int>(h_ref[b].qs[i]) - static_cast<int>(h_got[b].qs[i]));
+            if (d > max_qi) max_qi = d;
+        }
+    }
+    std::printf("[Test E2 odce8_rht_q8] max_d_diff=%.6e | max_q_diff=%d\n", max_d, max_qi);
+    cudaFree(d_x); cudaFree(d_y); cudaFree(d_s); cudaFree(d_ref); cudaFree(d_got);
+    return max_d < 1e-5f && max_qi <= 1;
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +374,7 @@ int main() {
     ok = ok && test_rht_roundtrip(4, 2048);
     ok = ok && test_rht_roundtrip(4, 512);
     ok = ok && test_moe_act_and_merge();
+    ok = ok && test_rht_q8_and_lut();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }

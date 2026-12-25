@@ -47,6 +47,10 @@ const uint32_t* moe_e8p_table_dev(int device = -1);
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 // ODCE8 matrix-free Kronecker Hadamard transform (signs[dim] in {-1,+1}, dim=2048 or 512).
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s);
+// ODCE8 fused forward RHT + Q8_1 quantization (eliminates global FP32 x_rht round-trip + separate quant_q8 launch).
+void odce8_rht_q8(const float* x, const int8_t* signs, Q8Blk* out, int N, int dim, cudaStream_t s);
+// Device pointer to the 512 KiB (65,536 x uint64_t) ODCE8_2B decode LUT (initialised lazily per device; no __device__ pointer symbol).
+const uint64_t* odce8_2b_lut_dev(int device = -1);
 // ODCE8 fused RHT_inv(I) -> silu(g)*u -> RHT_fwd(I) reading gu [P, 2I] -> float or Q8Blk.
 void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s);
 // ODCE8 weighted expert sum -> RHT_inv(D) + sh_y * sigmoid(sg) -> y_out (and optional hc_inject into h).

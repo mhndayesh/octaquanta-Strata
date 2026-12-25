@@ -179,7 +179,8 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
 // ---------------------------------------------------------------------------------------------------------------------------------------------- weight unpack: 8 weights of a lane as 2 words of 4 bytes
 // bytes are the unsigned bit patterns of codes 2..6 (q = byte - half) and signed int8 integers for codes 1, 7, 8
 template <int C, int L = 0>
-__device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
+__device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1,
+                                        const uint64_t* odce8_lut = nullptr) {
     if constexpr (L == 0 && C == 7) {   // the 0.2.29 code (shared table only)
         const uint32_t v = ld16(blk + 6 + 2 * lane);
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
@@ -231,8 +232,15 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint8_t* p3 = blk + 6 + 3 * lane;
         odce8_decode_3bytes_i8(p3[0], p3[1], p3[2], w0, w1);
     } else if constexpr (C == 10) {
-        const uint8_t* p2 = blk + 6 + 2 * lane;
-        odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
+        if (odce8_lut) {
+            const uint16_t code16 = static_cast<uint16_t>(ld16(blk + 6 + 2 * lane));
+            const uint64_t packed = __ldg(odce8_lut + code16);
+            w0 = static_cast<uint32_t>(packed);
+            w1 = static_cast<uint32_t>(packed >> 32);
+        } else {
+            const uint8_t* p2 = blk + 6 + 2 * lane;
+            odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
+        }
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -254,7 +262,8 @@ __device__ __forceinline__ float qval(uint32_t wp, int j) {
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
 // rowp[r]: the first superblock of RB rows; act[t]: the activation row of token t (float [K] or Q8Blk [K/64]); only the first ntok tokens are used.  acc[r][t] gets the butterfly-summed row dots.
 template <int C, bool Q8, int RB, int NT, int L = 0>
-__device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT]) {
+__device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT],
+                                        const uint64_t* odce8_lut = nullptr) {
     constexpr int SB = sb_bytes(C);
     const int g = lane >> 3, idx0 = lane * 8;
 #pragma unroll
@@ -270,7 +279,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
             const uint8_t* blk = rowp[r] + static_cast<size_t>(sb) * SB;
             const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
             eff[r] = D * div255(blk[2 + g]);
-            unpack8<C, L>(blk, lane, tab, w0[r], w1[r]);
+            unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
         }
         if constexpr (!Q8) {
             float q[RB][8];
@@ -325,7 +334,8 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8, int L = 0>
 __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
-                                              const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
+                                              const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p,
+                                              const uint64_t* __restrict__ odce8_lut = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int e = layer_base + idx[p];
@@ -346,7 +356,7 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
         for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
         float acc[kRB][1];
         const void* ap[1] = {a};
-        row_dot<C, Q8, kRB, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc);
+        row_dot<C, Q8, kRB, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc, odce8_lut);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kRB; ++r)
@@ -534,7 +544,7 @@ template <bool DN, bool Q8 = false, int L = 0>
 __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
-                                                 float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                                 float* __restrict__ out, const uint32_t* __restrict__ e8p, const uint64_t* __restrict__ odce8_lut = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
@@ -566,7 +576,7 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 #pragma unroll
         for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
         float acc[kGRB][kGNT];
-        row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc);
+        row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc, odce8_lut);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kGRB; ++r)
@@ -1246,7 +1256,8 @@ __global__ void k_fwht128(const float* __restrict__ x, float* __restrict__ y, in
 }
 
 template <int L = 0>
-__global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __restrict__ blocks, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+__global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __restrict__ blocks, float* __restrict__ out, const uint32_t* __restrict__ e8p,
+                                                     const uint64_t* __restrict__ odce8_lut = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int lane = threadIdx.x;
     dispatch_code(code, [&](auto cc) {
@@ -1256,7 +1267,7 @@ __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __
         const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
         const float eff = D * div255(blk[2 + (lane >> 3)]);
         uint32_t w0, w1;
-        unpack8<C, L>(blk, lane, s_tab, w0, w1);
+        unpack8<C, L>(blk, lane, s_tab, w0, w1, odce8_lut);
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[static_cast<size_t>(blockIdx.x) * 256 + lane * 8 + j] = qval<C>(qprep<C>(j < 4 ? w0 : w1), j & 3) * eff;
     });
@@ -1265,7 +1276,8 @@ __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __
 __global__ void k_div255(float* out) { out[threadIdx.x] = div255(threadIdx.x); }
 
 template <bool Q8, int L = 0>
-__global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+__global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, float* __restrict__ out,
+                                                  const uint32_t* __restrict__ e8p, const uint64_t* __restrict__ odce8_lut = nullptr) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     dispatch_code(code, [&](auto cc) {
@@ -1275,14 +1287,40 @@ __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __re
         const uint8_t* rp[1] = {W + static_cast<size_t>(min(row, rows - 1)) * nsb * sb_bytes(C)};
         float acc[1][1];
         const void* ap[1] = {act};
-        row_dot<C, Q8, 1, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc);
+        row_dot<C, Q8, 1, 1, L>(rp, nsb, ap, 1, lane, s_tab, acc, odce8_lut);
         if (lane == 0 && row < rows) out[row] = acc[0][0];
     });
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------- host side: the E8P table per device
+// ---------------------------------------------------------------------------------------------------------------------------------------------- host side: the E8P & ODCE8_2B tables per device
 std::mutex g_mu;
 const uint32_t* g_e8p_dev[64] = {};
+std::atomic<uint64_t*> g_odce8_2b_lut_dev[64];
+
+__global__ void k_init_odce8_2b_lut(uint64_t* __restrict__ lut) {
+    const uint32_t code = blockIdx.x * blockDim.x + threadIdx.x;
+    if (code >= 65536u) return;
+    uint32_t w0 = 0, w1 = 0;
+    odce8_decode_2bytes_i8(static_cast<uint8_t>(code & 0xFFu), static_cast<uint8_t>(code >> 8), w0, w1);
+    lut[code] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+}
+
+const uint64_t* odce8_lut_ensure(int dev) {
+    const int slot = dev & 63;
+    uint64_t* p = g_odce8_2b_lut_dev[slot].load(std::memory_order_acquire);
+    if (p) return p;
+    std::lock_guard<std::mutex> lk(g_mu);
+    p = g_odce8_2b_lut_dev[slot].load(std::memory_order_relaxed);
+    if (p) return p;
+    if (cudaMalloc(&p, 65536ull * sizeof(uint64_t)) != cudaSuccess) return nullptr;
+    k_init_odce8_2b_lut<<<256, 256>>>(p);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaFree(p);
+        return nullptr;
+    }
+    g_odce8_2b_lut_dev[slot].store(p, std::memory_order_release);
+    return p;
+}
 
 const uint32_t* e8p_dev() {
     int dev = 0;
@@ -1343,6 +1381,7 @@ bool moe_init(int device) {
         ok = g_e8p_dev[dev & 63] != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
+    if (ok) (void)odce8_lut_ensure(dev);
     if (ok && arch::monomoe_on(dev)) monomoe_swapab_init(dev);
     if (device >= 0 && device != cur) cudaSetDevice(cur);
     return ok;
@@ -1414,8 +1453,57 @@ __global__ void k_odce8_rht_q4(const float* __restrict__ x, const int8_t* __rest
     }
 }
 
+const uint64_t* odce8_2b_lut_dev(int device) {
+    int dev = device;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    }
+    return odce8_lut_ensure(dev);
+}
+
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s) {
     k_odce8_rht_q4<<<N, 256, static_cast<size_t>(dim) * sizeof(float), s>>>(x, signs, y, dim, inv);
+}
+
+__global__ void k_odce8_rht_q8_q4(const float* __restrict__ x, const int8_t* __restrict__ signs, Q8Blk* __restrict__ out, int dim) {
+    extern __shared__ float sh[];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nw = blockDim.x >> 5;
+    const int row = blockIdx.x;
+    const float* xb = x + static_cast<size_t>(row) * dim;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
+
+    for (int i = tid; i < dim; i += blockDim.x) {
+        sh[i] = odce8_warp_fwht32(xb[i] * static_cast<float>(signs[i]), lane);
+    }
+    __syncthreads();
+
+    const int half_d = dim >> 1;
+    int shift = 5;
+    for (int step = 32; step < dim; step <<= 1, ++shift) {
+        const int mask = step - 1;
+        for (int p = tid; p < half_d; p += blockDim.x) {
+            const int i0 = ((p >> shift) << (shift + 1)) | (p & mask);
+            const int i1 = i0 + step;
+            const float a = sh[i0], c = sh[i1];
+            sh[i0] = a + c;
+            sh[i1] = a - c;
+        }
+        __syncthreads();
+    }
+
+    for (int b = warp; b < dim / 128; b += nw) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = sh[b * 128 + lane * 4 + j] * inv_sqrt_d;
+        dk::q8_store_warp(v, lane, out + (static_cast<size_t>(row) * (dim / 64) + b * 2));
+    }
+}
+
+void odce8_rht_q8(const float* x, const int8_t* signs, Q8Blk* out, int N, int dim, cudaStream_t s) {
+    k_odce8_rht_q8_q4<<<N, 256, static_cast<size_t>(dim) * sizeof(float), s>>>(x, signs, out, dim);
 }
 
 template <bool OUT_Q8>
@@ -1565,8 +1653,9 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
-    if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
-    else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+    const uint64_t* olut = odce8_2b_lut_dev();
+    if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut);
+    else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), olut);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
@@ -1579,8 +1668,9 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
-    if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
-    else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+    const uint64_t* olut = odce8_2b_lut_dev();
+    if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut);
+    else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), olut);
 }
 
 bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (I % 128) == 0 && (D & 255) == 0 && (I & 255) == 0; }
@@ -1675,7 +1765,7 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev());
 }
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
@@ -1691,21 +1781,21 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev());
 }
 
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    (lut_mode() != 0 ? k_grouped<false, true, 1> : k_grouped<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    (lut_mode() != 0 ? k_grouped<false, true, 1> : k_grouped<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), odce8_2b_lut_dev());
 }
 
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    (lut_mode() != 0 ? k_grouped<true, true, 1> : k_grouped<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    (lut_mode() != 0 ? k_grouped<true, true, 1> : k_grouped<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), odce8_2b_lut_dev());
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side of the tensor-core grouped kernels
@@ -2617,11 +2707,11 @@ void moe_monomoe_prefetch_last32(const uint8_t* sec4, const ExpertDesc* desc, in
 
 namespace debug {
 void div255_all(float* out256, cudaStream_t s) { k_div255<<<1, 256, 0, s>>>(out256); }
-void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) { (lut_mode() != 0 ? k_debug_decode<1> : k_debug_decode<0>)<<<n_sb, 32, 0, s>>>(code, blocks, out, e8p_dev()); }
+void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) { (lut_mode() != 0 ? k_debug_decode<1> : k_debug_decode<0>)<<<n_sb, 32, 0, s>>>(code, blocks, out, e8p_dev(), odce8_2b_lut_dev()); }
 void dot_rows(int code, const uint8_t* W, int rows, int K, const float* x, const Q8Blk* q8, float* out, cudaStream_t s) {
     const int grid = (rows + 3) / 4;
-    if (q8) (lut_mode() != 0 ? k_debug_dot<true, 1> : k_debug_dot<true, 0>)<<<grid, 128, 0, s>>>(code, W, rows, K, q8, out, e8p_dev());
-    else (lut_mode() != 0 ? k_debug_dot<false, 1> : k_debug_dot<false, 0>)<<<grid, 128, 0, s>>>(code, W, rows, K, x, out, e8p_dev());
+    if (q8) (lut_mode() != 0 ? k_debug_dot<true, 1> : k_debug_dot<true, 0>)<<<grid, 128, 0, s>>>(code, W, rows, K, q8, out, e8p_dev(), odce8_2b_lut_dev());
+    else (lut_mode() != 0 ? k_debug_dot<false, 1> : k_debug_dot<false, 0>)<<<grid, 128, 0, s>>>(code, W, rows, K, x, out, e8p_dev(), odce8_2b_lut_dev());
 }
 }  // namespace debug
 
