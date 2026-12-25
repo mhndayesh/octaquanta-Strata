@@ -42,6 +42,24 @@ static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint
         const int off = j & 4;
         return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
     }
+    if (CODE == 11) {
+        float q8[8];
+        e8p12_decode_u16_f(*(device const ushort*)(pl + 2 * (j >> 3)), q8);
+        const int off = j & 4;
+        return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
+    }
+    if (CODE == 12) {
+        float q8[8];
+        qtip_decode_lane_f<5>(pl, j >> 3, q8);
+        const int off = j & 4;
+        return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
+    }
+    if (CODE == 13) {
+        float q8[8];
+        qtip_decode_lane_f<6>(pl, j >> 3, q8);
+        const int off = j & 4;
+        return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
+    }
     if (CODE == 7) {
         const uint pr = *(device const ushort*)(pl + 2 * (j >> 3));
         const uint idx = pr & 255u, sg = (pr >> 8) >> (j & 4);
@@ -74,7 +92,7 @@ static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint
     return q - (CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : 31.5f);
 }
 
-inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7 || code == 10) ? 70 : (code == 3 || code == 9) ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
+inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7 || code == 10 || code == 11) ? 70 : code == 12 ? 86 : (code == 3 || code == 9 || code == 13) ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
 
 inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device const float* x, uint lane) {
     float acc[1] = {0.0f};
@@ -88,6 +106,9 @@ inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device con
         case 7: sk_row_dot<7, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         case 9: sk_row_dot<9, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         case 10: sk_row_dot<10, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 11: sk_row_dot<11, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 12: sk_row_dot<12, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 13: sk_row_dot<13, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         default: sk_row_dot<8, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
     }
     return acc[0];
@@ -404,6 +425,9 @@ inline void sk_dot_g_code(int code, device const uchar* rowp, int nsb, device co
         case 7: sk_row_dot_g<7>(rowp, nsb, x, K, xi, lane, acc); break;
         case 9: sk_row_dot_g<9>(rowp, nsb, x, K, xi, lane, acc); break;
         case 10: sk_row_dot_g<10>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 11: sk_row_dot_g<11>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 12: sk_row_dot_g<12>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 13: sk_row_dot_g<13>(rowp, nsb, x, K, xi, lane, acc); break;
         default: sk_row_dot_g<8>(rowp, nsb, x, K, xi, lane, acc); break;
     }
 }
@@ -600,6 +624,9 @@ kernel void q4m_sg_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 7: q4m_sg_gu_body<7>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         case 9: q4m_sg_gu_body<9>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         case 10: q4m_sg_gu_body<10>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
+        case 11: q4m_sg_gu_body<11>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
+        case 12: q4m_sg_gu_body<12>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
+        case 13: q4m_sg_gu_body<13>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         default: q4m_sg_gu_body<8>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
     }
 }
@@ -666,6 +693,9 @@ kernel void q4m_sg_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 7: q4m_sg_dn_run<7>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         case 9: q4m_sg_dn_run<9>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         case 10: q4m_sg_dn_run<10>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
+        case 11: q4m_sg_dn_run<11>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
+        case 12: q4m_sg_dn_run<12>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
+        case 13: q4m_sg_dn_run<13>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         default: q4m_sg_dn_run<8>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
     }
 }

@@ -12,9 +12,76 @@
 #include <vector>
 
 #include "sk_e8p_tab.inc"
+#include <algorithm>
 
 namespace {
-int sbb(int c) { return c == 1 ? 58 : (c == 2 || c == 7 || c == 10) ? 70 : (c == 3 || c == 9) ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+int sbb(int c) { return c == 1 ? 58 : (c == 2 || c == 7 || c == 10 || c == 11) ? 70 : c == 12 ? 86 : (c == 3 || c == 9 || c == 13) ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+
+static const int8_t kQtipLutRef[256] = {
+    -127, -111, -103,  -97,  -93,  -89,  -86,  -83,  -81,  -79,  -77,  -75,  -73,  -71,  -70,  -68,
+     -67,  -65,  -64,  -63,  -62,  -61,  -60,  -59,  -57,  -57,  -56,  -55,  -54,  -53,  -52,  -51,
+     -50,  -49,  -49,  -48,  -47,  -46,  -46,  -45,  -44,  -43,  -43,  -42,  -41,  -41,  -40,  -39,
+     -39,  -38,  -37,  -37,  -36,  -36,  -35,  -34,  -34,  -33,  -33,  -32,  -32,  -31,  -31,  -30,
+     -29,  -29,  -28,  -28,  -27,  -27,  -26,  -26,  -25,  -25,  -24,  -24,  -23,  -23,  -22,  -22,
+     -21,  -21,  -20,  -20,  -19,  -19,  -18,  -18,  -17,  -17,  -17,  -16,  -16,  -15,  -15,  -14,
+     -14,  -13,  -13,  -12,  -12,  -12,  -11,  -11,  -10,  -10,   -9,   -9,   -8,   -8,   -8,   -7,
+      -7,   -6,   -6,   -5,   -5,   -5,   -4,   -4,   -3,   -3,   -2,   -2,   -2,   -1,   -1,    0,
+       0,    1,    1,    2,    2,    2,    3,    3,    4,    4,    5,    5,    5,    6,    6,    7,
+       7,    8,    8,    8,    9,    9,   10,   10,   11,   11,   12,   12,   12,   13,   13,   14,
+      14,   15,   15,   16,   16,   17,   17,   17,   18,   18,   19,   19,   20,   20,   21,   21,
+      22,   22,   23,   23,   24,   24,   25,   25,   26,   26,   27,   27,   28,   28,   29,   29,
+      30,   31,   31,   32,   32,   33,   33,   34,   34,   35,   36,   36,   37,   37,   38,   39,
+      39,   40,   41,   41,   42,   43,   43,   44,   45,   46,   46,   47,   48,   49,   49,   50,
+      51,   52,   53,   54,   55,   56,   57,   57,   59,   60,   61,   62,   63,   64,   65,   67,
+      68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
+};
+
+struct E8p12Ref { uint8_t cb[2048]; uint8_t par[256]; };
+static const E8p12Ref& e8p12_ref() {
+    static const E8p12Ref t = []() {
+        E8p12Ref r{};
+        struct C { int n2; uint8_t v[8]; };
+        C cands[1024]; int cnt = 0;
+        const uint8_t vals[4] = {1, 3, 5, 7};
+        for (int i0 = 0; i0 < 4; ++i0) for (int i1 = 0; i1 < 4; ++i1) for (int i2 = 0; i2 < 4; ++i2) for (int i3 = 0; i3 < 4; ++i3)
+        for (int i4 = 0; i4 < 4; ++i4) for (int i5 = 0; i5 < 4; ++i5) for (int i6 = 0; i6 < 4; ++i6) for (int i7 = 0; i7 < 4; ++i7) {
+            const int n2 = vals[i0]*vals[i0] + vals[i1]*vals[i1] + vals[i2]*vals[i2] + vals[i3]*vals[i3]
+                         + vals[i4]*vals[i4] + vals[i5]*vals[i5] + vals[i6]*vals[i6] + vals[i7]*vals[i7];
+            if (n2 <= 48 && cnt < 1024) {
+                C& c = cands[cnt++]; c.n2 = n2;
+                c.v[0]=vals[i0]; c.v[1]=vals[i1]; c.v[2]=vals[i2]; c.v[3]=vals[i3];
+                c.v[4]=vals[i4]; c.v[5]=vals[i5]; c.v[6]=vals[i6]; c.v[7]=vals[i7];
+            }
+        }
+        std::sort(cands, cands + cnt, [](const C& a, const C& b) {
+            if (a.n2 != b.n2) return a.n2 < b.n2;
+            for (int j = 0; j < 8; ++j) if (a.v[j] != b.v[j]) return a.v[j] < b.v[j];
+            return false;
+        });
+        for (int i = 0; i < 256; ++i) {
+            uint8_t p = 0;
+            for (int j = 0; j < 8; ++j) { r.cb[i*8+j] = cands[i].v[j]; p ^= uint8_t((cands[i].v[j] >> 1) & 1u); }
+            r.par[i] = p;
+        }
+        return r;
+    }();
+    return t;
+}
+
+static uint32_t qtip_hash_ref(uint32_t u) {
+    uint32_t h = u * 0x9E3779B1u; h ^= (h >> 16); h *= 0x85EBCA6Bu; h ^= (h >> 13); return h;
+}
+static uint32_t qtip_edge_ref(const uint8_t* pl, int k, int t) {
+    if (t < 0) return 0u;
+    if (k == 5) {
+        const int o = (t >> 3) * 5;
+        uint64_t v = uint64_t(pl[o]) | (uint64_t(pl[o+1])<<8) | (uint64_t(pl[o+2])<<16) | (uint64_t(pl[o+3])<<24) | (uint64_t(pl[o+4])<<32);
+        return uint32_t((v >> (5 * (t & 7))) & 0x1Full);
+    }
+    const int o = (t >> 2) * 3;
+    uint32_t v = uint32_t(pl[o]) | (uint32_t(pl[o+1])<<8) | (uint32_t(pl[o+2])<<16);
+    return (v >> (6 * (t & 3))) & 0x3Fu;
+}
 
 static void odce8_d8_ref(const double x[8], double z[8]) {
     double sum_z = 0.0, max_ad = -1.0, max_d = 0.0;
@@ -67,7 +134,26 @@ double weight(const uint8_t* blk, int code, int i) {
         odce8_e8_ref(qs, c);
         q = std::rint(2.0 * (qv[j] - mul * c[j]));
     }
-    else if (code == 7) {
+    else if (code == 11) {
+        const E8p12Ref& t12 = e8p12_ref();
+        const int grp = i / 8, j = i % 8;
+        const int idx = pl[2 * grp];
+        const uint8_t flags = pl[2 * grp + 1];
+        const uint32_t sg7 = flags & 0x7Fu;
+        uint32_t pc = 0; for (int b = 0; b < 7; ++b) pc += (sg7 >> b) & 1u;
+        const uint32_t sg = sg7 | (((pc ^ uint32_t(t12.par[idx])) & 1u) << 7);
+        const int m2 = 2 * int(t12.cb[idx * 8 + j]);
+        q = (((sg >> j) & 1u) ? -m2 : m2) + ((flags & 0x80u) ? -1 : 1);
+    } else if (code == 12 || code == 13) {
+        const int K = (code == 12) ? 5 : 6;
+        const int step = i >> 1, sub = i & 1;
+        const uint32_t e0 = qtip_edge_ref(pl, K, step - 2);
+        const uint32_t e1 = qtip_edge_ref(pl, K, step - 1);
+        const uint32_t e2 = qtip_edge_ref(pl, K, step);
+        const uint32_t u = ((((e0 << K) | e1) & 0xFFu) << K) | e2;
+        const uint32_t h = qtip_hash_ref(u);
+        q = double(kQtipLutRef[sub ? ((h >> 8) & 0xFFu) : (h & 0xFFu)]);
+    } else if (code == 7) {
         const int grp = i / 8, j = i % 8;
         const int idx = pl[2 * grp], sg = pl[2 * grp + 1];
         const double m = kE8pTab[idx * 8 + j];
@@ -100,7 +186,7 @@ int main() {
     const int lib = cx.compile({"sk_codes.metal"});
     std::printf("device %s\n", cx.device_name().c_str());
     int fails = 0, runs = 0;
-    for (int code = 1; code <= 10; ++code) {
+    for (int code = 1; code <= 13; ++code) {
         for (int K : {512, 2048}) {
             for (int rows : {37, 128}) {
                 for (int NT : {1, 4, 16}) {

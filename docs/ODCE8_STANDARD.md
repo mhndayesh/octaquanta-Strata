@@ -6,17 +6,18 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 
 ## 1. Binary & Math Specification (`.strata v1.1`)
 
-| Field | `ODCE8_3B` (code **`9`**) | `ODCE8_2B` (code **`10`**) |
-|---|---:|---:|
-| Lattice | Nested `E8 / 8E8` (8D Voronoi) | Nested `E8 / 4E8` (8D Voronoi) |
-| Effective bits/weight | `3.03125 bpw` (`3.1875` w/ header) | `2.03125 bpw` (`2.1875` w/ header) |
-| Superblock size (256 weights) | **`102 B`** (`6 B` hdr + `32 × 3 B`) | **`70 B`** (`6 B` hdr + `32 × 2 B`) |
-| Header layout | `fp16 D` + `4 × u8 sub-scales u[0..3]` (one per 64 weights) | Same |
-| Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same |
-| Exact integer range (`2 * p[i]`) | **`[-16 .. +14]`** (31 unique ints; e.g., payload `04 00 00` decodes first coordinate to `-16`) | **`[-8 .. +8]`** |
-| `code_signed(code)` | `true` | `true` |
-| `S_xd` scaling | **None** (zero `S_xd` division) | **None** |
-| Required manifest tensors | `odce8.rht_signs.2048` (`2048 B` `int8`), `odce8.rht_signs.512` (`512 B` `int8`) | Same |
+| Field | `ODCE8_3B` (code **`9`**) | `ODCE8_2B` (code **`10`**) | `E8P12` (code **`11`**) | `QTIP-2.5` (code **`12`**) | `QTIP-3.0` (code **`13`**) |
+|---|---:|---:|---:|---:|---:|
+| Lattice / Codec | Nested `E8 / 8E8` | Nested `E8 / 4E8` | QuIP# `E8P12` (65,536 unique pts) | QTIP TCQ `K=5` (2.5 bpw) | QTIP TCQ `K=6` (3.0 bpw) |
+| Effective bits/weight | `3.03125 bpw` (`3.1875` w/ hdr) | `2.03125 bpw` (`2.1875` w/ hdr) | `2.0 bpw` (`2.1875` w/ hdr) | `2.5 bpw` (`2.6875` w/ hdr) | `3.0 bpw` (`3.1875` w/ hdr) |
+| Superblock size (256 w) | **`102 B`** (`6 B` + `32 × 3 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`86 B`** (`6 B` + `80 B`) | **`102 B`** (`6 B` + `96 B`) |
+| Header layout | `fp16 D` + `4 × u8 u[0..3]` (per 64 w) | Same | Same | Same | Same |
+| Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same | Same | Same | Same |
+| Decode LUT | None (exact ALU) | Optional 512 KiB | **2 KiB LDS** (bit-31 parity) | **256 B `__constant__`** | **256 B `__constant__`** |
+| `code_signed(code)` | `true` | `true` | `true` | `true` | `true` |
+| `S_xd` scaling | **None** | **None** | **None** | **None** | **None** |
+| GGUF GGML Type ID | `44` (`QK=512, 194 B`) | `45` (`QK=512, 130 B`) | **`47`** (`QK=256, 70 B`) | **`48`** (`QK=256, 86 B`) | **`49`** (`QK=256, 102 B`) |
+| Required manifest tensors | `odce8.rht_signs.2048`, `.512` | Same | Same | Same | Same |
 
 ### Execution Flow (Identical Across All Backends)
 1. **Input rotation:** `x_r = RHT(x, signs_2048)` (`inv = 0`, normalized by `1 / sqrt(2048)`).
@@ -28,21 +29,23 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 ### Standard Companion Formats
 - **Bit-exact 5-bit hot-expert VRAM cache (`STRATA_ODCE8_HOT_BITS=5`, default):** Packs `ODCE8_3B` (`[-16..+14]`) with **bias `+16`** (`[0..30] ⊂ [0..31]`) into **`160 B / 256 weights`** (`1.875 MiB/expert` vs `3.00 MiB/expert` for `int8`). Verified **`0.000000e+00`** max abs diff (`Test H`, including `-16` boundary payload `04 00 00`).
 - **External `STRP v1` profile (`terminal/data/qwen4_strp_ranks.bin`):** Ranks hot experts per layer for VRAM placement and hot-cache pre-decoding.
-- **`Q4-MALL` MTP draft head (`--mtp <path> --spec 2` with `STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1`):** Compresses MTP draft weights from `203.4 MiB` (`fp32`) to **`28.7 MiB`**, fitting inside L3/Infinity Cache.
+- **`Q4-MALL` MTP draft head (`--mtp <path> --spec 2` with `STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1`):** Compresses MTP draft weights from `203.4 MiB` (`fp32`) to **`28.7 MiB`**, fitting inside L3/Infinity Cache. **`S-005`:** Routes `Q4_G64` MTP draft head through `repack_s8p_to_q4g64` + `gpu::gemv_q4g64` even when `STRATA_Q4_PACK_S8=1` or `STRATA_Q4_TIERED_HEAD>0` (`34.0 MiB` for 32k shortlist, `257.7 MiB` for full 248k).
+- **Tiered `lm_head` (`STRATA_Q4_TIERED_HEAD=<K>`, `S-004`):** 3-slice contiguous `lm_head`: `INT8` hot `[0..K-1]`, `Q4_G64` (`__dp4a` + zero-borrow SWAR unpack) cold `[K..V-513]`, `INT8` special tail `[V-512..V-1]` (covers all 33 Qwen4 special tokens `248044..248076`). Cuts `lm_head` VRAM/BW `515.3 → 292.2 MiB` (`-43.3%`), 100% HIP-graph capturable.
+- **Wide 16-bit QTIP loads & E8P12 LDS bit-31 parity (`S-003`):** Moves `E8P12` (code `11`) 2 KiB LUT to LDS with bit-31 parity (`PF32 1.619 → 1.223 ms`, `1.32×` faster); keeps `QTIP` (codes `12/13`) `256 B` LUT in `__constant__` with wide aligned 16-bit window loads (`+9.0%` decode, `+3.0%` prefill on RDNA4).
 - **1-GPU `gdn_s4` trunk compaction (`STRATA_Q4_TRUNK_COMPACT=gdn_s4`):** Opt-in load-time compaction keeping `hyper_connection` and `shared_expert` in `S8_K` while shrinking GDN trunk projections to fit all `10,240/10,240` full-3-bit experts on a single 16 GB GPU (`16/16`, `0 loops`).
 
 ---
 
 ## 2. 4-Vendor + CPU Support & Verification Matrix
 
-| Platform / Vendor | Backend Path | Architectures | Codes `9/10` | `RHT` + `odce8_moe_act` | 5-bit Hot Cache | Status on This Host |
+| Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ | ✅ default (`5`) | **LIVE-VERIFIED** on Dual 16 GB RX 9070 XT (`gfx1201`, Tests A–K `ALL PASS`, 16-prompt `16/16`) |
-| **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ (`odce8_rht_cpu`) | N/A | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
-| **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_tc8_unified`, `k_gemv`, `k_grouped`) | ✅ | ✅ default (`5`) | **CODE-AUDITED / CI-READY** *(fixed missing `9/10` in `q4_moe_unified_prefill.cuh`; `nvcc` not installed locally)* |
-| **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 float/Q8 `dp4a`, grouped, XMX) | ✅ (SYCL `local_accessor`) | N/A *(direct decode)* | **HOST C++20 VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
-| **Apple Silicon Metal** | `engine/metal/` (`sk_codes.metal`, `q4m_moe.metal`, `q4m_mm.metal`) | M1–M5 (Apple GPU + Neural Accel.) | ✅ (pure-MSL exact E8 Voronoi) | ✅ (`q4m_odce8_rht`, `q4m_odce8_moe_act`) | N/A *(unified memory)* | **STATIC-AUDITED** *(requires macOS / Xcode Metal toolchain)* |
-| **ARM64 CPU** | `q4_moe_cpu.cpp` | NEON / scalar | ✅ | ✅ (`odce8_rht_cpu`) | N/A | **PORTABLE C++20** *(no ARM intrinsics required)* |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `170.7 t/s` / `3,494 t/s`) |
+| **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
+| **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
+| **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
+| **Apple Silicon Metal** | `engine/metal/` (`sk_codes.metal`, `q4m_moe.metal`, `q4m_mm.metal`) | M1–M5 (Apple GPU + Neural Accel.) | ✅ (pure-MSL exact E8) | ✅ (`E8P12_TAB`, `QTIP_LUT`) | ✅ (`q4m_odce8_rht`, `q4m_odce8_moe_act`) | **REF PARITY VERIFIED + STATIC-AUDITED** *(requires macOS Xcode Metal toolchain)* |
+| **ARM64 CPU** | `q4_moe_cpu.cpp` | NEON / scalar | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **PORTABLE C++20** *(no ARM intrinsics required)* |
 
 ---
 
@@ -118,6 +121,8 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 | Model & Setup | 16-Prompt *(loops)* | **Prefill** *(reading, `pp512`)* | **Decode** *(typing, `tg128`)* | **Avg 16-Prompt Decode** *(peak)* | Hot-Cache Hit Rate |
 |---|---:|---:|---:|---:|---|
+| **`v4_mix_e8p12_qtip30`** (`13.709 GB`, 1 GPU, `10,240/0` VRAM, `ACT_Q8=1`, `tiered=32768`, `MTP(2) Q4_G64 full`) | **16/16** (`0`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
+| **`v4_mix_e8p12_qtip30`** (`13.709 GB`, 1 GPU, `10,240/0` VRAM, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`0`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
 | **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** *(153.10 peak)* | `359` exp (`14.30%`) |
 | **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** *(116.40 peak)* | `2,143+1,812` exp (`48.75%/62.28%`) |
 | **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` *(plain)* | **16/16** (`0`) | **1,782.56 t/s** | **76.49 t/s** | **76.47 t/s** | `2,143+1,812` exp (`47.75%/61.73%`) |
@@ -131,7 +136,7 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 - **CUDA (`12.9` & `13.0`):** `strata-q4-lite`, `q4_odce8_gpu_test`, `q4_specmoeoff_cpu_test` (`-DQ4LITE_BW_Q4=ON`)
 - **HIP (`ROCm 7.2.4`):** `gfx1030;gfx1100;gfx1151;gfx1201` + `q4_specmoeoff_cpu_test`
 - **SYCL (`oneAPI 2026.1`):** `engine/src/q4lite/sycl/port` target `strata-q4-lite` (`intel_gpu_bmg_g31`)
-- **Metal (`macos-26` + `metal-cpp_26`):** `strata`, `sk_codes_parity`, and `xcrun -sdk macosx metal -c` compile checks for `sk_codes.metal`, `q4m_moe.metal`, and `q4m_mm.metal`
+- **Metal (`macos-26` + `metal-cpp_26`):** `strata`, `sk_codes_parity` (codes `1..13`), and `xcrun -sdk macosx metal -c` compile checks for `sk_codes.metal`, `q4m_moe.metal`, and `q4m_mm.metal`
 
 ---
 

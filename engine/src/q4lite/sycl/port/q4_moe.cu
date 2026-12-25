@@ -65,16 +65,27 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
     case 6: f(std::integral_constant<int, 6>()); break;
     case 7: f(std::integral_constant<int, 7>()); break;
     case 8: f(std::integral_constant<int, 8>()); break;
+    case 9: f(std::integral_constant<int, 9>()); break;
+    case 10: f(std::integral_constant<int, 10>()); break;
+    case 11: f(std::integral_constant<int, 11>()); break;
+    case 12: f(std::integral_constant<int, 12>()); break;
+    case 13: f(std::integral_constant<int, 13>()); break;
     default: break;
     }
 }
 
+__constant__ uint32_t c_e8p12_tab[512];
+__constant__ int8_t c_qtip_lut[256];
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the shared table
-// Codes 1 and 7 need a 2 KiB table in shared memory: the E8P codebook (256 x 8 bytes, copied from global memory) or the S1.5 trit LUT (byte b -> its 5 signed trits as 5 bytes, 8 bytes per entry).
+// Codes 1, 7, and 11 need a 2 KiB table in shared memory: the E8P / E8P12 codebook or the S1.5 trit LUT.
 // A block-uniform call: it contains a __syncthreads().
 template <int C>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
-    if constexpr (C == 7) {
+    if constexpr (C == 11) {
+        for (int i = tid; i < 512; i += nt) s_tab[i] = c_e8p12_tab[i];
+        __syncthreads();
+    } else if constexpr (C == 7) {
         for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
         __syncthreads();
     } else if constexpr (C == 1) {
@@ -120,6 +131,37 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+    } else if constexpr (C == 9) {
+        const uint8_t* p3 = blk + 6 + 3 * lane;
+        odce8_decode_3bytes_i8(p3[0], p3[1], p3[2], w0, w1);
+    } else if constexpr (C == 10) {
+        const uint8_t* p2 = blk + 6 + 2 * lane;
+        odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
+    } else if constexpr (C == 11) {
+        const uint32_t v = ld16(blk + 6 + 2 * lane);
+        const uint32_t idx = v & 0xFFu, flags = v >> 8;
+        const uint32_t sg7 = flags & 0x7Fu;
+        const uint32_t raw0 = tab[idx * 2];
+        const uint32_t m1 = tab[idx * 2 + 1] << 1;
+        const uint32_t par = raw0 >> 31;
+        const uint32_t m0 = (raw0 & 0x7FFFFFFFu) << 1;
+        const uint32_t bit7 = (static_cast<uint32_t>(__popc(sg7)) ^ par) & 1u;
+        const uint32_t sg = sg7 | (bit7 << 7);
+        const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t q0 = swar_sub4(m0 ^ n0, n0);
+        const uint32_t q1 = swar_sub4(m1 ^ n1, n1);
+        if (flags & 0x80u) {
+            w0 = q0 - 0x01010101u;
+            w1 = q1 - 0x01010101u;
+        } else {
+            w0 = q0 + 0x01010101u;
+            w1 = q1 + 0x01010101u;
+        }
+    } else if constexpr (C == 12) {
+        qtip_decode_lane_i8_t<5>(blk + 6, lane, c_qtip_lut, w0, w1);
+    } else if constexpr (C == 13) {
+        qtip_decode_lane_i8_t<6>(blk + 6, lane, c_qtip_lut, w0, w1);
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -267,7 +309,7 @@ __device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpr
 // of k_act, once per block and expert) and streams its rows.  The last block to leave resets the queue and the counters.
 template <int C>
 __device__ __forceinline__ void ensure_tab(int& kind, uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
-    constexpr int want = (C == 1) ? 1 : (C == 7) ? 7 : 0;
+    constexpr int want = (C == 1) ? 1 : (C == 7) ? 7 : (C == 11) ? 11 : 0;
     if constexpr (want != 0) {
         if (kind != want) {
             __syncthreads();   // nobody may still read the old table
@@ -564,6 +606,15 @@ bool moe_init(int device) {
         ok = g_e8p_dev[dev & 63] != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
+    if (ok) {
+        uint8_t cb12[2048], par12[256];
+        build_e8p12_codebook(cb12, par12);
+        uint32_t cb12_packed[512];
+        std::memcpy(cb12_packed, cb12, 2048);
+        for (int i = 0; i < 256; ++i) cb12_packed[i * 2] |= (static_cast<uint32_t>(par12[i] & 1u) << 31);
+        ok = cudaMemcpyToSymbol(c_e8p12_tab, cb12_packed, 2048) == cudaSuccess &&
+             cudaMemcpyToSymbol(c_qtip_lut, kQtipGaussLutI8, 256) == cudaSuccess;
+    }
     if (device >= 0 && device != cur) cudaSetDevice(cur);
     return ok;
 }

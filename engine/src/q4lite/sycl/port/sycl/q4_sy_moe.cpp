@@ -104,14 +104,20 @@ inline void dispatch_code(int code, F&& f) {
     case 8: f(std::integral_constant<int, 8>()); break;
     case 9: f(std::integral_constant<int, 9>()); break;
     case 10: f(std::integral_constant<int, 10>()); break;
+    case 11: f(std::integral_constant<int, 11>()); break;
+    case 12: f(std::integral_constant<int, 12>()); break;
+    case 13: f(std::integral_constant<int, 13>()); break;
     default: break;
     }
 }
 
 template <int C>
-inline void fill_tab(const sy::Blk& b, uint32_t* s_tab, const uint32_t* e8p) {
+inline void fill_tab(const sy::Blk& b, uint32_t* s_tab, const uint32_t* e8p, const uint32_t* e8p12 = nullptr) {
     const int tid = b.tid(), nt = b.bdim();
-    if constexpr (C == 7) {
+    if constexpr (C == 11) {
+        for (int i = tid; i < 512; i += nt) s_tab[i] = e8p12[i];
+        b.sync();
+    } else if constexpr (C == 7) {
         for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
         b.sync();
     } else if constexpr (C == 1) {
@@ -134,7 +140,7 @@ inline void fill_tab(const sy::Blk& b, uint32_t* s_tab, const uint32_t* e8p) {
 }
 
 template <int C>
-inline void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
+inline void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, const int8_t* qtip_lut, uint32_t& w0, uint32_t& w1) {
     if constexpr (C == 7) {
         const uint32_t v = ld16(blk + 6 + 2 * lane);
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
@@ -161,6 +167,31 @@ inline void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t&
     } else if constexpr (C == 10) {
         const uint8_t* p2 = blk + 6 + 2 * lane;
         odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
+    } else if constexpr (C == 11) {
+        const uint32_t v = ld16(blk + 6 + 2 * lane);
+        const uint32_t idx = v & 0xFFu, flags = v >> 8;
+        const uint32_t sg7 = flags & 0x7Fu;
+        const uint32_t raw0 = tab[idx * 2];
+        const uint32_t m1 = tab[idx * 2 + 1] << 1;
+        const uint32_t par = raw0 >> 31;
+        const uint32_t m0 = (raw0 & 0x7FFFFFFFu) << 1;
+        const uint32_t bit7 = (static_cast<uint32_t>(sycl::popcount(sg7)) ^ par) & 1u;
+        const uint32_t sg = sg7 | (bit7 << 7);
+        const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t q0 = swar_sub4(m0 ^ n0, n0);
+        const uint32_t q1 = swar_sub4(m1 ^ n1, n1);
+        if (flags & 0x80u) {
+            w0 = q0 - 0x01010101u;
+            w1 = q1 - 0x01010101u;
+        } else {
+            w0 = q0 + 0x01010101u;
+            w1 = q1 + 0x01010101u;
+        }
+    } else if constexpr (C == 12) {
+        qtip_decode_lane_i8_t<5>(blk + 6, lane, qtip_lut, w0, w1);
+    } else if constexpr (C == 13) {
+        qtip_decode_lane_i8_t<6>(blk + 6, lane, qtip_lut, w0, w1);
     } else {
         uint32_t w[2];
         sy::load_w8<C>(blk + 6, 8 * lane, w);
@@ -177,7 +208,7 @@ inline float qval(uint32_t w, int j) {
 }
 
 template <int C, bool Q8, int RB, int NT>
-inline void row_dot_q4(const sy::Blk& b, const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT]) {
+inline void row_dot_q4(const sy::Blk& b, const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, const int8_t* qtip_lut, float (&acc)[RB][NT]) {
     constexpr int SB = sb_bytes(C);
     const int g = lane >> 3, idx0 = lane * 8;
 #pragma unroll
@@ -193,7 +224,7 @@ inline void row_dot_q4(const sy::Blk& b, const uint8_t* const (&rowp)[RB], int n
             const uint8_t* blk = rowp[r] + static_cast<size_t>(sb) * SB;
             const float D = sy::h2f(static_cast<uint16_t>(ld16(blk)));
             eff[r] = D * sy::kDiv255.v[blk[2 + g]];
-            unpack8<C>(blk, lane, tab, w0[r], w1[r]);
+            unpack8<C>(blk, lane, tab, qtip_lut, w0[r], w1[r]);
         }
         if constexpr (!Q8) {
             float q[RB][8];
@@ -273,7 +304,7 @@ inline void launch_sg32_grf(cudaStream_t s, int grid, int block, size_t smem, bo
 
 template <bool DN, bool Q8>
 void launch_k_gemv(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, int I,
-                   const void* act, float* out, const uint8_t* const* slab_ptrs, const uint32_t* e8p, cudaStream_t s) {
+                   const void* act, float* out, const uint8_t* const* slab_ptrs, const uint32_t* e8p, const uint32_t* e8p12, const int8_t* qtip_lut, cudaStream_t s) {
     if (P <= 0) return;
     const int gx = (rows + 4 * kRB - 1) / (4 * kRB);
     static const bool grf = (!std::getenv("Q4_DEC_GRF") || std::atoi(std::getenv("Q4_DEC_GRF")) != 0);
@@ -294,14 +325,14 @@ void launch_k_gemv(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, 
         const int row0 = (bx * 4 + warp) * kRB;
         dispatch_code(code, [&](auto cc) {
             constexpr int C = decltype(cc)::value;
-            fill_tab<C>(b, s_tab, e8p);
+            fill_tab<C>(b, s_tab, e8p, e8p12);
             const int nsb = K >> 8;
             const uint8_t* rp[kRB];
 #pragma unroll
             for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(sycl::min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
             float acc[kRB][1];
             const void* ap[1] = {a};
-            row_dot_q4<C, Q8, kRB, 1>(b, rp, nsb, ap, 1, lane, s_tab, acc);
+            row_dot_q4<C, Q8, kRB, 1>(b, rp, nsb, ap, 1, lane, s_tab, qtip_lut, acc);
             if (lane == 0) {
 #pragma unroll
                 for (int r = 0; r < kRB; ++r)
@@ -367,7 +398,7 @@ inline void bytes8_to_h2x4(uint32_t w0, uint32_t w1, uint32_t wq[4]) {
 
 template <int C, bool DN>
 inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int rows, int nsb, int row0, int sb, int g,
-                        const float* x, int K, int nt, int top_k, bool one_pass) {
+                        const float* x, int K, int nt, int top_k, bool one_pass, const int8_t* qtip_lut) {
     constexpr int SBB = sb_bytes(C);
     const int tid = b.tid();
     const int r = tid;   // kXmxWg == kXmxBmr == 128: one thread per weight row
@@ -377,7 +408,7 @@ inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         uint32_t w0, w1, wq[4];
-        unpack8<C>(rowg, g * 8 + c, sm.sTab, w0, w1);
+        unpack8<C>(rowg, g * 8 + c, sm.sTab, qtip_lut, w0, w1);
         bytes8_to_h2x4<C>(w0, w1, wq);
 #pragma unroll
         for (int j = 0; j < 4; ++j) sB32[(c * 4 + j) * (kXmxLdb / 2) + r] = wq[j];
@@ -422,9 +453,9 @@ inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int
 
 template <int C, bool DN>
 inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out,
-                          const int* pairs, int nt, int top_k, int row0, const uint32_t* e8p, bool one_pass) {
+                          const int* pairs, int nt, int top_k, int row0, const uint32_t* e8p, const uint32_t* e8p12, const int8_t* qtip_lut, bool one_pass) {
     constexpr int JN = 16;
-    fill_tab<C>(b, sm.sTab, e8p);
+    fill_tab<C>(b, sm.sTab, e8p, e8p12);
     const int tid = b.tid(), nsb = K >> 8;
     const int sgi = tid / JN, lane = tid % JN;
     if (tid < kXmxTn) sm.sPairs[tid] = tid < nt ? pairs[tid] : pairs[0];
@@ -445,7 +476,7 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
     jm::joint_matrix_fill(sg, t1, 0.0f);
     for (int sb = 0; sb < nsb; ++sb) {
         for (int g = 0; g < 4; ++g) {
-            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, one_pass);
+            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, one_pass, qtip_lut);
             b.sync();
             jm::joint_matrix_fill(sg, c0, 0.0f);
             jm::joint_matrix_fill(sg, c1, 0.0f);
@@ -484,7 +515,7 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
     for (int m = 0; m < kXmxTn; ++m) tot[m] = 0.0f;
     for (int sb = 0; sb < nsb; ++sb) {
         for (int g = 0; g < 4; ++g) {
-            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, false);
+            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, false, qtip_lut);
             b.sync();
             float cg[kXmxTn];
             for (int m = 0; m < kXmxTn; ++m) cg[m] = 0.0f;
@@ -508,7 +539,7 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
 
 template <bool DN>
 bool try_q4_grouped_xmx(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
-                        int P, int top_k, int rows, int K, int I, const float* x, float* out, const uint32_t* e8p, cudaStream_t s) {
+                        int P, int top_k, int rows, int K, int I, const float* x, float* out, const uint32_t* e8p, const uint32_t* e8p12, const int8_t* qtip_lut, cudaStream_t s) {
     static const int xmx_on = std::getenv("Q4_MOE_XMX") ? std::atoi(std::getenv("Q4_MOE_XMX")) : 1;
     static const int min_avg = std::getenv("Q4_MOE_XMX_MIN") ? std::atoi(std::getenv("Q4_MOE_XMX_MIN")) : 4;
     static const int moe_1p = std::getenv("STRATA_Q4_MOE_1PASS") ? std::atoi(std::getenv("STRATA_Q4_MOE_1PASS")) : 1;
@@ -540,7 +571,7 @@ bool try_q4_grouped_xmx(const GroupWork& w, const uint8_t* sec4, const ExpertDes
             const int row0 = bx * kXmxBmr;
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                xmx_tile_body<C, DN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, e8p, one_pass);
+                xmx_tile_body<C, DN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, e8p, e8p12, qtip_lut, one_pass);
             });
         };
         const size_t total = static_cast<size_t>(gx) * max_tiles * kXmxWg;
@@ -560,7 +591,7 @@ bool try_q4_grouped_xmx(const GroupWork& w, const uint8_t* sec4, const ExpertDes
 
 template <bool DN>
 void launch_k_grouped_scalar(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
-                             int P, int top_k, int rows, int K, int I, const float* act, float* out, const uint32_t* e8p, cudaStream_t s) {
+                             int P, int top_k, int rows, int K, int I, const float* act, float* out, const uint32_t* e8p, const uint32_t* e8p12, const int8_t* qtip_lut, cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const int gx = (rows + 4 * kGRB - 1) / (4 * kGRB);
     const int *perm = w.perm, *tile_e = w.tile_e, *tile_j = w.tile_j, *exp_start = w.exp_start, *exp_cnt = w.exp_cnt, *ntiles = w.ntiles;
@@ -589,13 +620,13 @@ void launch_k_grouped_scalar(const GroupWork& w, const uint8_t* sec4, const Expe
         const int row0 = (bx * 4 + warp) * kGRB;
         dispatch_code(code, [&](auto cc) {
             constexpr int C = decltype(cc)::value;
-            fill_tab<C>(b, s_tab, e8p);
+            fill_tab<C>(b, s_tab, e8p, e8p12);
             const int nsb = K >> 8;
             const uint8_t* rp[kGRB];
 #pragma unroll
             for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(sycl::min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
             float acc[kGRB][kGNT];
-            row_dot_q4<C, false, kGRB, kGNT>(b, rp, nsb, ap, cnt, lane, s_tab, acc);
+            row_dot_q4<C, false, kGRB, kGNT>(b, rp, nsb, ap, cnt, lane, s_tab, qtip_lut, acc);
             if (lane == 0) {
 #pragma unroll
                 for (int r = 0; r < kGRB; ++r)
@@ -608,9 +639,11 @@ void launch_k_grouped_scalar(const GroupWork& w, const uint8_t* sec4, const Expe
     });
 }
 
-// ---------------------------------------------------------------------------------------------- host E8P table per device
+// ---------------------------------------------------------------------------------------------- host E8P / E8P12 / QTIP tables per device
 std::mutex g_mu;
 const uint32_t* g_e8p_dev[64] = {};
+const uint32_t* g_e8p12_dev[64] = {};
+const int8_t* g_qtip_dev[64] = {};
 
 const uint32_t* e8p_dev() {
     int dev = 0;
@@ -619,6 +652,28 @@ const uint32_t* e8p_dev() {
     if (!p) {
         moe_init(dev);
         p = g_e8p_dev[dev & 63];
+    }
+    return p;
+}
+
+const uint32_t* e8p12_dev() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t* p = g_e8p12_dev[dev & 63];
+    if (!p) {
+        moe_init(dev);
+        p = g_e8p12_dev[dev & 63];
+    }
+    return p;
+}
+
+const int8_t* qtip_dev() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int8_t* p = g_qtip_dev[dev & 63];
+    if (!p) {
+        moe_init(dev);
+        p = g_qtip_dev[dev & 63];
     }
     return p;
 }
@@ -658,6 +713,32 @@ bool moe_init(int device) {
         ok = g_e8p_dev[dev & 63] != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
+    if (ok) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_e8p12_dev[dev & 63]) {
+            uint8_t cb12[2048], par12[256];
+            build_e8p12_codebook(cb12, par12);
+            uint32_t cb12_packed[512];
+            std::memcpy(cb12_packed, cb12, 2048);
+            for (int i = 0; i < 256; ++i) cb12_packed[i * 2] |= (static_cast<uint32_t>(par12[i] & 1u) << 31);
+            void* q = nullptr;
+            if (cudaMalloc(&q, 2048) == cudaSuccess && cudaMemcpy(q, cb12_packed, 2048, cudaMemcpyHostToDevice) == cudaSuccess) {
+                g_e8p12_dev[dev & 63] = static_cast<uint32_t*>(q);
+            } else {
+                if (q) cudaFree(q);
+                ok = false;
+            }
+        }
+        if (ok && !g_qtip_dev[dev & 63]) {
+            void* q = nullptr;
+            if (cudaMalloc(&q, 256) == cudaSuccess && cudaMemcpy(q, kQtipGaussLutI8, 256, cudaMemcpyHostToDevice) == cudaSuccess) {
+                g_qtip_dev[dev & 63] = static_cast<int8_t*>(q);
+            } else {
+                if (q) cudaFree(q);
+                ok = false;
+            }
+        }
+    }
     if (device >= 0 && device != cur) cudaSetDevice(cur);
     return ok;
 }
@@ -673,8 +754,8 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
-    if (act_q8) launch_k_gemv<false, true>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), s);
-    else launch_k_gemv<false, false>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), s);
+    if (act_q8) launch_k_gemv<false, true>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), e8p12_dev(), qtip_dev(), s);
+    else launch_k_gemv<false, false>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev(), e8p12_dev(), qtip_dev(), s);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
@@ -722,8 +803,8 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
-    if (act_q8) launch_k_gemv<true, true>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), s);
-    else launch_k_gemv<true, false>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), s);
+    if (act_q8) launch_k_gemv<true, true>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), e8p12_dev(), qtip_dev(), s);
+    else launch_k_gemv<true, false>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), e8p12_dev(), qtip_dev(), s);
 }
 
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s) {
@@ -888,14 +969,14 @@ void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
 
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
                 cudaStream_t s) {
-    if (try_q4_grouped_xmx<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, x, gu, e8p_dev(), s)) return;
-    launch_k_grouped_scalar<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, x, gu, e8p_dev(), s);
+    if (try_q4_grouped_xmx<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, x, gu, e8p_dev(), e8p12_dev(), qtip_dev(), s)) return;
+    launch_k_grouped_scalar<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, x, gu, e8p_dev(), e8p12_dev(), qtip_dev(), s);
 }
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
                 cudaStream_t s) {
-    if (try_q4_grouped_xmx<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, act, ye, e8p_dev(), s)) return;
-    launch_k_grouped_scalar<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, act, ye, e8p_dev(), s);
+    if (try_q4_grouped_xmx<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, act, ye, e8p_dev(), e8p12_dev(), qtip_dev(), s)) return;
+    launch_k_grouped_scalar<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, act, ye, e8p_dev(), e8p12_dev(), qtip_dev(), s);
 }
 
 namespace debug {
@@ -903,17 +984,19 @@ namespace debug {
 void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) {
     if (n_sb <= 0) return;
     const uint32_t* e8p = e8p_dev();
+    const uint32_t* e8p12 = e8p12_dev();
+    const int8_t* qtip_lut = qtip_dev();
     sy::launch(s, n_sb, 32, 512 * sizeof(uint32_t), [=](sy::Blk b, char* smem) {
         uint32_t* s_tab = reinterpret_cast<uint32_t*>(smem);
         const int lane = b.tid();
         dispatch_code(code, [&](auto cc) {
             constexpr int C = decltype(cc)::value;
-            fill_tab<C>(b, s_tab, e8p);
+            fill_tab<C>(b, s_tab, e8p, e8p12);
             const uint8_t* blk = blocks + static_cast<size_t>(b.bid()) * sb_bytes(C);
             const float D = sy::h2f(static_cast<uint16_t>(ld16(blk)));
             const float eff = D * sy::kDiv255.v[blk[2 + (lane >> 3)]];
             uint32_t w0, w1;
-            unpack8<C>(blk, lane, s_tab, w0, w1);
+            unpack8<C>(blk, lane, s_tab, qtip_lut, w0, w1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) out[static_cast<size_t>(b.bid()) * 256 + lane * 8 + j] = qval<C>(j < 4 ? w0 : w1, j & 3) * eff;
         });
@@ -924,18 +1007,20 @@ void dot_rows(int code, const uint8_t* W, int rows, int K, const float* x, const
     if (rows <= 0) return;
     const int grid = (rows + 3) / 4;
     const uint32_t* e8p = e8p_dev();
+    const uint32_t* e8p12 = e8p12_dev();
+    const int8_t* qtip_lut = qtip_dev();
     if (q8) {
         sy::launch(s, grid, 128, 512 * sizeof(uint32_t), [=](sy::Blk b, char* smem) {
             uint32_t* s_tab = reinterpret_cast<uint32_t*>(smem);
             const int lane = b.lane(), row = b.bid() * 4 + b.warp();
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                fill_tab<C>(b, s_tab, e8p);
+                fill_tab<C>(b, s_tab, e8p, e8p12);
                 const int nsb = K >> 8;
                 const uint8_t* rp[1] = {W + static_cast<size_t>(sycl::min(row, rows - 1)) * nsb * sb_bytes(C)};
                 float acc[1][1];
                 const void* ap[1] = {q8};
-                row_dot_q4<C, true, 1, 1>(b, rp, nsb, ap, 1, lane, s_tab, acc);
+                row_dot_q4<C, true, 1, 1>(b, rp, nsb, ap, 1, lane, s_tab, qtip_lut, acc);
                 if (lane == 0 && row < rows) out[row] = acc[0][0];
             });
         });
@@ -945,12 +1030,12 @@ void dot_rows(int code, const uint8_t* W, int rows, int K, const float* x, const
             const int lane = b.lane(), row = b.bid() * 4 + b.warp();
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                fill_tab<C>(b, s_tab, e8p);
+                fill_tab<C>(b, s_tab, e8p, e8p12);
                 const int nsb = K >> 8;
                 const uint8_t* rp[1] = {W + static_cast<size_t>(sycl::min(row, rows - 1)) * nsb * sb_bytes(C)};
                 float acc[1][1];
                 const void* ap[1] = {x};
-                row_dot_q4<C, false, 1, 1>(b, rp, nsb, ap, 1, lane, s_tab, acc);
+                row_dot_q4<C, false, 1, 1>(b, rp, nsb, ap, 1, lane, s_tab, qtip_lut, acc);
                 if (lane == 0 && row < rows) out[row] = acc[0][0];
             });
         });
