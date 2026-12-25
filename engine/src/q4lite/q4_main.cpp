@@ -16,6 +16,7 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_moe.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
@@ -590,7 +591,7 @@ int main(int argc, char** argv) {
     int split_layer = f.cfg().n_layers;
     if (use_gpu2) {
         if (o.gpu2 == o.device) { std::fprintf(stderr, "--gpu2 must differ from --device\n"); return 2; }
-        split_layer = (o.split_layer > 0) ? o.split_layer : (f.cfg().n_layers == 40 ? 30 : (f.cfg().n_layers * 3) / 4);
+        split_layer = (o.split_layer > 0) ? o.split_layer : (f.cfg().n_layers == 40 ? 24 : (f.cfg().n_layers * 3) / 5);
         if (split_layer <= 0 || split_layer >= f.cfg().n_layers) { std::fprintf(stderr, "--split-layer must be in 1..%d\n", f.cfg().n_layers - 1); return 2; }
         el_mode = 0;
         lo.layer_start = 0;
@@ -801,9 +802,22 @@ int main(int argc, char** argv) {
         EngineOptions mtp_eo = eo;
         mtp_eo.device = mtp_dev;
         if (!mtp.load(mf, mtp_dev, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        if (use_gpu2 && !model2.embed.p && !model2.h_embed) {
-            model2.h_embed = model.h_embed;
-            model2.embed = model.embed;
+    if (use_gpu2 && !model2.embed.p && !model2.h_embed) {
+            if (model.h_embed) {
+                model2.h_embed = model.h_embed;
+                model2.embed = model.embed;
+            } else {
+                const TensorInfo* te = f.man().find("model.language_model.embed_tokens.weight");
+                if (te) {
+                    static std::vector<uint8_t> s_mtp_embed_host;
+                    s_mtp_embed_host.resize(static_cast<size_t>(te->bytes));
+                    if (f.read_tensor(*te, 1, s_mtp_embed_host.data(), err)) {
+                        model2.h_embed = s_mtp_embed_host.data();
+                        model2.embed = model.embed;
+                        model2.embed.p = nullptr;
+                    }
+                }
+            }
         }
         if (!mtp.init(mtp_model, mtp_eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
@@ -990,6 +1004,8 @@ int main(int argc, char** argv) {
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
         const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
+        gpu::odce8_hot_stats_print(o.device);
+        if (use_gpu2) gpu::odce8_hot_stats_print(o.gpu2);
         if (serve_rc != 0) {
             std::fflush(stdout);
             std::fflush(stderr);

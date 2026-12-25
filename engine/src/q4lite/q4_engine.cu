@@ -135,7 +135,11 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         else gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, out, out_q8, s, slabs);
     };
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (!m.odce8_rht && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    static const bool use_odce8_fused = [] { const char* e = std::getenv("STRATA_ODCE8_FUSED"); return e && e[0] == '1'; }();
+    if (m.odce8_rht && use_odce8_fused && N == 1 && (!d_xr_q8 || !d_act_q8) && ms.q8_max == 0 && gpu::odce8_moe_fused_ok(c.top_k, c.D, c.I_moe)) {
+        gpu::odce8_moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, m.d_rht_signs_512,
+                                     d_gu, d_ye, ms.ctr, slabs, m.d_odce8_hot_gu, m.d_odce8_hot_dn, m.odce8_hot_bits, s);
+    } else if (!m.odce8_rht && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
@@ -146,30 +150,30 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::grouped_route(ms.gw, d_idx, P, s);
         if (d_xr_q8 && d_act_q8) {
             if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s, m.d_odce8_hot_gu);
+            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s, m.d_odce8_hot_gu, m.odce8_hot_bits);
             run_act(d_act_q8, true);
-            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s, m.d_odce8_hot_dn);
+            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s, m.d_odce8_hot_dn, m.odce8_hot_bits);
         } else {
-            gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s, m.d_odce8_hot_gu);
+            gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s, m.d_odce8_hot_gu, m.odce8_hot_bits);
             run_act(d_act, false);
-            gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s, m.d_odce8_hot_dn);
+            gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s, m.d_odce8_hot_dn, m.odce8_hot_bits);
         }
     } else if (d_xr_q8 && d_act_q8) {
         // Blackwell FAST mode (Defect B1 fix) or ODCE8 fused RHT-Q8: 72-byte Q8Blk __dp4a path for routed MoE decode
         if (!xr_q8_ready) gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs, m.d_odce8_hot_gu);
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs, m.d_odce8_hot_gu, m.odce8_hot_bits);
         run_act(d_act_q8, true);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs, m.d_odce8_hot_dn);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs, m.d_odce8_hot_dn, m.odce8_hot_bits);
     } else if (ms.q8_max > 0 && N <= ms.q8_max) {
         // STRATA_HALO_Q4 fast form (lossy, listed in HANDOFF.md): the rotated input and the expert activations as Q8_1 blocks, the dot products on v_dot4 (q4_moe.cu's Q8 = true kernels)
         if (!xr_q8_ready || m.odce8_rht) gpu::quant_q8(d_xr, ms.q8x, N, c.D, false, s);
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs, m.d_odce8_hot_gu);
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs, m.d_odce8_hot_gu, m.odce8_hot_bits);
         run_act(ms.q8a, true);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8a, true, d_ye, s, slabs, m.d_odce8_hot_dn);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8a, true, d_ye, s, slabs, m.d_odce8_hot_dn, m.odce8_hot_bits);
     } else {
-        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, slabs, m.d_odce8_hot_gu);
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, slabs, m.d_odce8_hot_gu, m.odce8_hot_bits);
         run_act(d_act, false);
-        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs, m.d_odce8_hot_dn);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs, m.d_odce8_hot_dn, m.odce8_hot_bits);
     }
 }
 
@@ -3052,7 +3056,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice(spec_commit)", err)) return false;
     I.spec_open = false;
-    const bool stream_ord = gpu::rdna23_mtp_on(opt.device);
+    const bool stream_ord = gpu::rdna23_mtp_on(opt.device) || stage1_ != nullptr || (m_->layer_start > 0);
     if (stream_ord) {
         if (!I.mix->rollback_on_stream(I.spec_pos0, n_keep, I.s, err)) return false;
     } else {

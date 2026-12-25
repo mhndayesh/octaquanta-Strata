@@ -315,4 +315,65 @@ inline void reencode_s8k_to_s4k(const uint8_t* src, uint8_t* dst, size_t n_sb) {
     }
 }
 
+// Load-time host compaction: S8_K (262 B / 256 weights) -> S6_K (198 B / 256 weights).
+// Layout matches sk_codecs.cpp unpack_s6k_sb: pl[0..127] = low 4 bits (lo=even, hi=odd), pl[128..191] = high 2 bits (4 per byte).
+inline void reencode_s8k_to_s6k(const uint8_t* src, uint8_t* dst, size_t n_sb) {
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* sb_in = src + s * 262;
+        uint8_t* sb_out = dst + s * 198;
+        uint16_t dh_in = 0;
+        std::memcpy(&dh_in, sb_in, 2);
+        const float d_in = q4_fp16_to_f32(dh_in);
+        float w[256];
+        float amax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int g = 0; g < 4; ++g) {
+            const float eff_in = d_in * (static_cast<float>(sb_in[2 + g]) / 255.0f);
+            const int8_t* q_in = reinterpret_cast<const int8_t*>(sb_in + 6 + g * 64);
+            float gm = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                const float v = static_cast<float>(q_in[i]) * eff_in;
+                w[g * 64 + i] = v;
+                const float av = fabsf(v);
+                if (av > gm) gm = av;
+            }
+            amax[g] = gm;
+        }
+        const float max_a = std::max({amax[0], amax[1], amax[2], amax[3]});
+        if (max_a <= 0.0f) {
+            std::memset(sb_out, 0, 198);
+            continue;
+        }
+        const uint16_t dh_out = q4_f32_to_fp16(max_a / 31.5f);
+        const float d_out = q4_fp16_to_f32(dh_out);
+        std::memcpy(sb_out, &dh_out, 2);
+        uint8_t q_out[256];
+        for (int g = 0; g < 4; ++g) {
+            if (d_out <= 0.0f || amax[g] <= 0.0f) {
+                sb_out[2 + g] = 0;
+                for (int i = 0; i < 64; ++i) q_out[g * 64 + i] = 32;
+                continue;
+            }
+            int u = static_cast<int>(std::lrintf((amax[g] / (31.5f * d_out)) * 255.0f));
+            u = std::max(1, std::min(255, u));
+            sb_out[2 + g] = static_cast<uint8_t>(u);
+            const float inv_eff = 1.0f / (d_out * (static_cast<float>(u) / 255.0f));
+            for (int i = 0; i < 64; ++i) {
+                int q = static_cast<int>(std::lrintf(w[g * 64 + i] * inv_eff + 31.5f));
+                q_out[g * 64 + i] = static_cast<uint8_t>(std::max(0, std::min(63, q)));
+            }
+        }
+        uint8_t* pl = sb_out + 6;
+        for (int i = 0; i < 128; ++i) {
+            pl[i] = static_cast<uint8_t>((q_out[2 * i] & 0x0Fu) | ((q_out[2 * i + 1] & 0x0Fu) << 4));
+        }
+        uint8_t* ph = pl + 128;
+        for (int i = 0; i < 64; ++i) {
+            ph[i] = static_cast<uint8_t>(((q_out[4 * i] >> 4) & 3u) |
+                                         (((q_out[4 * i + 1] >> 4) & 3u) << 2) |
+                                         (((q_out[4 * i + 2] >> 4) & 3u) << 4) |
+                                         (((q_out[4 * i + 3] >> 4) & 3u) << 6));
+        }
+    }
+}
+
 }  // namespace strata::q4lite

@@ -171,6 +171,7 @@ public:
     uint64_t packed_bytes = 0;
     uint64_t odce8_hot_bytes = 0;
     int odce8_hot_experts = 0;
+    int odce8_hot_bits = 8;
     const int8_t* const* d_odce8_hot_gu = nullptr;
     const int8_t* const* d_odce8_hot_dn = nullptr;
     gpu::BwVheadBitplane vhead_bp;
@@ -216,6 +217,7 @@ private:
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
+    bool load_embed_host_only_ = false;
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;

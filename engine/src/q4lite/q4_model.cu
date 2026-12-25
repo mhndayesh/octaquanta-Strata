@@ -31,7 +31,7 @@ struct LoaderImpl {
     bool dry = true;
     bool stream_pack = false;
     bool bf16_gates = false;
-    bool compact_trunk_s4 = false;
+    int compact_trunk_mode = 0;   // 0=off, 1=s4, 2=gdn_s4, 3=s6
     size_t cursor = 0;
     uint8_t* stage = nullptr;
     uint8_t* d_stage = nullptr;
@@ -96,29 +96,34 @@ struct LoaderImpl {
         const bool keep_s8 = (name == "lm_head.weight" || name == "model.language_model.embed_tokens.weight" ||
                               name.find("hyper_connection") != std::string::npos ||
                               name.find("shared_expert.gate_proj") != std::string::npos ||
-                              name.find("shared_expert.up_proj") != std::string::npos);
-        if (compact_trunk_s4 && code == 8 && !keep_s8) {
+                              name.find("shared_expert.up_proj") != std::string::npos ||
+                              (compact_trunk_mode == 2 && name.find("self_attn") != std::string::npos));
+        if (compact_trunk_mode != 0 && code == 8 && !keep_s8) {
+            const bool to_s6 = (compact_trunk_mode == 3);
+            const int dst_code = to_s6 ? kCodeS6K : kCodeS4K;
+            const size_t dst_sb = static_cast<size_t>(sb_bytes(dst_code));
             const size_t n_sb_row = static_cast<size_t>(cols / 256);
             const size_t src_row_b = n_sb_row * 262;
-            const size_t dst_row_b = n_sb_row * 134;
+            const size_t dst_row_b = n_sb_row * dst_sb;
             const size_t dst_bytes = static_cast<size_t>(rows) * dst_row_b;
             const size_t at = slot(dst_bytes);
             if (!dry) {
                 const int max_r = std::max(1, static_cast<int>(kStage / src_row_b));
                 const uint64_t base = f.section_offset(1) + t->off;
-                std::vector<uint8_t> tmp_s4(static_cast<size_t>(std::min(max_r, rows)) * dst_row_b);
+                std::vector<uint8_t> tmp_dst(static_cast<size_t>(std::min(max_r, rows)) * dst_row_b);
                 for (int r0 = 0; r0 < rows; r0 += max_r) {
                     const int nr = std::min(max_r, rows - r0);
                     const size_t nb_in = static_cast<size_t>(nr) * src_row_b;
                     const size_t nb_out = static_cast<size_t>(nr) * dst_row_b;
                     if (!f.reader().read_at(base + static_cast<uint64_t>(r0) * src_row_b, stage, nb_in, err)) return false;
-                    reencode_s8k_to_s4k(stage, tmp_s4.data(), static_cast<size_t>(nr) * n_sb_row);
-                    cudaError_t e = cudaMemcpy(m.arena_ + at + static_cast<size_t>(r0) * dst_row_b, tmp_s4.data(), nb_out, cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (S4_K trunk)"); return false; }
+                    if (to_s6) reencode_s8k_to_s6k(stage, tmp_dst.data(), static_cast<size_t>(nr) * n_sb_row);
+                    else reencode_s8k_to_s4k(stage, tmp_dst.data(), static_cast<size_t>(nr) * n_sb_row);
+                    cudaError_t e = cudaMemcpy(m.arena_ + at + static_cast<size_t>(r0) * dst_row_b, tmp_dst.data(), nb_out, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (compact trunk)"); return false; }
                 }
             }
             out.p = dev(at);
-            out.code = kCodeS4K;
+            out.code = dst_code;
             out.rows = rows;
             out.cols = cols;
             out.qp = nullptr;
@@ -359,10 +364,15 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 #endif
         L.stream_pack = ok;
         {
+            const char* tc = std::getenv("STRATA_Q4_TRUNK_COMPACT");
             const char* ts4 = std::getenv("STRATA_Q4_TRUNK_S4");
-            L.compact_trunk_s4 = (ts4 && ts4[0] == '1');
-            if (L.compact_trunk_s4) {
-                std::fprintf(stderr, "q4lite: STRATA_Q4_TRUNK_S4=1 active (compacting non-embed/non-head S8_K trunk -> S4_K)\n");
+            if (tc && std::strcmp(tc, "s6") == 0) L.compact_trunk_mode = 3;
+            else if (tc && std::strcmp(tc, "gdn_s4") == 0) L.compact_trunk_mode = 2;
+            else if (tc && std::strcmp(tc, "s4") == 0) L.compact_trunk_mode = 1;
+            else if (ts4 && ts4[0] == '1') L.compact_trunk_mode = 1;
+            if (L.compact_trunk_mode != 0) {
+                const char* mname = L.compact_trunk_mode == 3 ? "s6" : (L.compact_trunk_mode == 2 ? "gdn_s4" : "s4");
+                std::fprintf(stderr, "q4lite: trunk compaction mode=%s active\n", mname);
             }
         }
 #if defined(STRATA_USE_HIP)
@@ -575,9 +585,15 @@ bool GpuModel::build_odce8_hot_cache(const std::vector<uint32_t>& hot_order, uin
     } else {
         budget = (free_b > margin) ? (free_b - margin) : 0;
     }
+    const char* hb_env = std::getenv("STRATA_ODCE8_HOT_BITS");
+    const int hot_bits = (hb_env && std::strcmp(hb_env, "8") == 0) ? 8 : 5;
     const size_t n = experts.size();
-    const size_t gu_bytes = static_cast<size_t>(2) * cfg.I_moe * cfg.D;
-    const size_t dn_bytes = static_cast<size_t>(cfg.D) * cfg.I_moe;
+    const size_t gu_bytes = (hot_bits == 5)
+        ? (static_cast<size_t>(2) * cfg.I_moe * (cfg.D >> 8) * 160u)
+        : (static_cast<size_t>(2) * cfg.I_moe * cfg.D);
+    const size_t dn_bytes = (hot_bits == 5)
+        ? (static_cast<size_t>(cfg.D) * (cfg.I_moe >> 8) * 160u)
+        : (static_cast<size_t>(cfg.D) * cfg.I_moe);
     const size_t tab_bytes = 2 * n * sizeof(const int8_t*);
     if (budget < gu_bytes + dn_bytes + tab_bytes) return true;
     budget -= tab_bytes;
@@ -633,12 +649,14 @@ bool GpuModel::build_odce8_hot_cache(const std::vector<uint32_t>& hot_order, uin
         const uint8_t* slab = h_slabs[it.k];
         if (it.do_gu) {
             int8_t* dst = odce8_hot_buf_ + it.gu_off;
-            gpu::odce8_3b_predecode_i8(slab + 2 * cfg.I_moe, 2 * cfg.I_moe, cfg.D, dst, 0);
+            if (hot_bits == 5) gpu::odce8_3b_predecode_p5(slab + 2 * cfg.I_moe, 2 * cfg.I_moe, cfg.D, reinterpret_cast<uint8_t*>(dst), 0);
+            else gpu::odce8_3b_predecode_i8(slab + 2 * cfg.I_moe, 2 * cfg.I_moe, cfg.D, dst, 0);
             h_gu[it.k] = dst;
         }
         if (it.do_dn) {
             int8_t* dst = odce8_hot_buf_ + it.dn_off;
-            gpu::odce8_3b_predecode_i8(slab + d.dn_off, cfg.D, cfg.I_moe, dst, 0);
+            if (hot_bits == 5) gpu::odce8_3b_predecode_p5(slab + d.dn_off, cfg.D, cfg.I_moe, reinterpret_cast<uint8_t*>(dst), 0);
+            else gpu::odce8_3b_predecode_i8(slab + d.dn_off, cfg.D, cfg.I_moe, dst, 0);
             h_dn[it.k] = dst;
         }
     }
@@ -653,9 +671,10 @@ bool GpuModel::build_odce8_hot_cache(const std::vector<uint32_t>& hot_order, uin
     d_odce8_hot_dn = odce8_hot_dn_tab_;
     odce8_hot_bytes = used + tab_bytes;
     odce8_hot_experts = static_cast<int>(items.size());
+    odce8_hot_bits = hot_bits;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "q4lite odce8: int8 hot-expert cache active (%d experts, %.1f MiB VRAM, predecoded in %.1f ms)\n",
-                 odce8_hot_experts, odce8_hot_bytes / (1024.0 * 1024.0), ms);
+    std::fprintf(stderr, "q4lite odce8: %s hot-expert cache active (%d experts, %.1f MiB VRAM, predecoded in %.1f ms)\n",
+                 hot_bits == 5 ? "p5 (5-bit exact)" : "int8", odce8_hot_experts, odce8_hot_bytes / (1024.0 * 1024.0), ms);
     return true;
 }
 

@@ -474,6 +474,210 @@ static bool test_s8k_to_s4k_roundtrip() {
     return cos > 0.995;
 }
 
+static bool test_odce8_3b_hot_cache_p5_parity() {
+    const int D = 2048, I = 512, rows = 2 * I, top_k = 1;
+    const int nsb = D / 256;
+    const size_t sb_b = static_cast<size_t>(sb_bytes(9));
+    const size_t sx_b = static_cast<size_t>(I) * 2;
+    const size_t wgu_b = static_cast<size_t>(rows) * nsb * sb_b;
+    const size_t p5_b = static_cast<size_t>(rows) * nsb * 160u;
+    std::vector<uint8_t> h_slab(sx_b + wgu_b, 0);
+    for (size_t i = 0; i < wgu_b; ++i) h_slab[sx_b + i] = static_cast<uint8_t>(xorshift32() & 0xFFu);
+    for (int r = 0; r < rows; ++r) {
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t* blk = h_slab.data() + sx_b + (static_cast<size_t>(r) * nsb + s) * sb_b;
+            const __half d = __float2half(0.05f);
+            std::memcpy(blk, &d, 2);
+            blk[2] = blk[3] = blk[4] = blk[5] = 255;
+        }
+    }
+    std::vector<float> h_x(D);
+    for (auto& v : h_x) v = randf(1.0f);
+
+    uint8_t *d_slab = nullptr, *d_hot_p5 = nullptr;
+    const int8_t** d_hot_tab = nullptr;
+    strata::q4lite::ExpertDesc* d_desc = nullptr;
+    int* d_idx = nullptr;
+    float *d_x = nullptr, *d_ref = nullptr, *d_got = nullptr;
+    check_cu(cudaMalloc(&d_slab, h_slab.size()), "malloc p5 slab");
+    check_cu(cudaMalloc(&d_hot_p5, p5_b), "malloc p5 buf");
+    check_cu(cudaMalloc(reinterpret_cast<void**>(&d_hot_tab), sizeof(const int8_t*)), "malloc p5 tab");
+    check_cu(cudaMalloc(&d_desc, sizeof(strata::q4lite::ExpertDesc)), "malloc p5 desc");
+    check_cu(cudaMalloc(&d_idx, sizeof(int)), "malloc p5 idx");
+    check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc p5 x");
+    check_cu(cudaMalloc(&d_ref, rows * sizeof(float)), "malloc p5 ref");
+    check_cu(cudaMalloc(&d_got, rows * sizeof(float)), "malloc p5 got");
+
+    strata::q4lite::ExpertDesc hd{};
+    hd.off = 0; hd.gu_code = 9; hd.dn_code = 9; hd.dn_off = static_cast<int>(sx_b + wgu_b); hd.body_bytes = static_cast<int>(h_slab.size());
+    int h_idx = 0;
+    check_cu(cudaMemcpy(d_slab, h_slab.data(), h_slab.size(), cudaMemcpyHostToDevice), "H2D p5 slab");
+    check_cu(cudaMemcpy(d_desc, &hd, sizeof(hd), cudaMemcpyHostToDevice), "H2D p5 desc");
+    check_cu(cudaMemcpy(d_idx, &h_idx, sizeof(int), cudaMemcpyHostToDevice), "H2D p5 idx");
+    check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D p5 x");
+
+    odce8_3b_predecode_p5(d_slab + sx_b, rows, D, d_hot_p5, 0);
+    const int8_t* h_tab = reinterpret_cast<const int8_t*>(d_hot_p5);
+    check_cu(cudaMemcpy(d_hot_tab, &h_tab, sizeof(const int8_t*), cudaMemcpyHostToDevice), "H2D p5 tab");
+
+    moe_gu(d_slab, d_desc, 0, d_idx, 1, top_k, 1, D, I, d_x, false, d_ref, 0, nullptr, nullptr, 8);
+    moe_gu(d_slab, d_desc, 0, d_idx, 1, top_k, 1, D, I, d_x, false, d_got, 0, nullptr, d_hot_tab, 5);
+    if (!check_cu(cudaDeviceSynchronize(), "sync p5 parity")) return false;
+
+    std::vector<float> h_ref(rows), h_got(rows);
+    check_cu(cudaMemcpy(h_ref.data(), d_ref, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H p5 ref");
+    check_cu(cudaMemcpy(h_got.data(), d_got, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H p5 got");
+    float max_diff = 0.0f;
+    for (int r = 0; r < rows; ++r) max_diff = std::fmax(max_diff, std::fabs(h_ref[r] - h_got[r]));
+    std::printf("[Test H odce8_3b_hot_cache_p5] max_abs_diff = %.6e\n", max_diff);
+
+    cudaFree(d_slab); cudaFree(d_hot_p5); cudaFree(d_hot_tab); cudaFree(d_desc);
+    cudaFree(d_idx); cudaFree(d_x); cudaFree(d_ref); cudaFree(d_got);
+    return max_diff == 0.0f;
+}
+
+static bool test_odce8_fused_parity() {
+    const int D = 2048, I = 512, top_k = 8, E = 2;
+    const size_t sx_b = static_cast<size_t>(I) * 2;
+    const size_t wgu3_b = static_cast<size_t>(2 * I) * (D / 256) * sb_bytes(9);
+    const size_t wdn3_b = static_cast<size_t>(D) * (I / 256) * sb_bytes(9);
+    const size_t wgu2_b = static_cast<size_t>(2 * I) * (D / 256) * sb_bytes(10);
+    const size_t wdn2_b = static_cast<size_t>(D) * (I / 256) * sb_bytes(10);
+    const size_t s0_b = sx_b + wgu3_b + wdn3_b;
+    const size_t s1_b = sx_b + wgu2_b + wdn2_b;
+    std::vector<uint8_t> h_sec4(s0_b + s1_b, 0);
+    auto fill_mat = [](uint8_t* base, int rows, int nsb, int code) {
+        const size_t sb = sb_bytes(code);
+        for (int r = 0; r < rows; ++r) {
+            for (int s = 0; s < nsb; ++s) {
+                uint8_t* blk = base + (static_cast<size_t>(r) * nsb + s) * sb;
+                const __half d = __float2half(0.03f);
+                std::memcpy(blk, &d, 2);
+                blk[2] = blk[3] = blk[4] = blk[5] = 200;
+                for (size_t i = 6; i < sb; ++i) blk[i] = static_cast<uint8_t>(xorshift32() & 0xFFu);
+            }
+        }
+    };
+    fill_mat(h_sec4.data() + sx_b, 2 * I, D / 256, 9);
+    fill_mat(h_sec4.data() + sx_b + wgu3_b, D, I / 256, 9);
+    fill_mat(h_sec4.data() + s0_b + sx_b, 2 * I, D / 256, 10);
+    fill_mat(h_sec4.data() + s0_b + sx_b + wgu2_b, D, I / 256, 10);
+
+    std::vector<strata::q4lite::ExpertDesc> hd(E);
+    hd[0] = {0, 9, 9, static_cast<int>(sx_b + wgu3_b), static_cast<int>(s0_b)};
+    hd[1] = {s0_b, 10, 10, static_cast<int>(sx_b + wgu2_b), static_cast<int>(s1_b)};
+    std::vector<int> h_idx = {0, 1, 0, 1, 0, 1, 0, 1};
+    std::vector<float> h_x(D);
+    std::vector<int8_t> h_s512(I);
+    for (auto& v : h_x) v = randf(0.5f);
+    for (auto& s : h_s512) s = (xorshift32() & 1u) ? 1 : -1;
+
+    uint8_t* d_sec4 = nullptr; uint8_t* d_hot_gu = nullptr; uint8_t* d_hot_dn = nullptr;
+    const int8_t **d_hgu_tab = nullptr, **d_hdn_tab = nullptr;
+    strata::q4lite::ExpertDesc* d_desc = nullptr;
+    int *d_idx = nullptr, *d_ctr = nullptr;
+    int8_t* d_s512 = nullptr;
+    float *d_x = nullptr, *d_gu = nullptr, *d_act = nullptr, *d_ye_ref = nullptr, *d_ye_got = nullptr;
+    const size_t gu_p5_b = static_cast<size_t>(2 * I) * (D / 256) * 160u;
+    const size_t dn_p5_b = static_cast<size_t>(D) * (I / 256) * 160u;
+    check_cu(cudaMalloc(&d_sec4, h_sec4.size()), "malloc f sec4");
+    check_cu(cudaMalloc(&d_hot_gu, gu_p5_b), "malloc f hgu");
+    check_cu(cudaMalloc(&d_hot_dn, dn_p5_b), "malloc f hdn");
+    check_cu(cudaMalloc(reinterpret_cast<void**>(&d_hgu_tab), E * sizeof(const int8_t*)), "malloc f hgutab");
+    check_cu(cudaMalloc(reinterpret_cast<void**>(&d_hdn_tab), E * sizeof(const int8_t*)), "malloc f hdntab");
+    check_cu(cudaMalloc(&d_desc, E * sizeof(strata::q4lite::ExpertDesc)), "malloc f desc");
+    check_cu(cudaMalloc(&d_idx, top_k * sizeof(int)), "malloc f idx");
+    check_cu(cudaMalloc(&d_ctr, 32 * sizeof(int)), "malloc f ctr");
+    check_cu(cudaMalloc(&d_s512, I), "malloc f s512");
+    check_cu(cudaMalloc(&d_x, D * sizeof(float)), "malloc f x");
+    check_cu(cudaMalloc(&d_gu, static_cast<size_t>(top_k) * 2 * I * sizeof(float)), "malloc f gu");
+    check_cu(cudaMalloc(&d_act, static_cast<size_t>(top_k) * I * sizeof(float)), "malloc f act");
+    check_cu(cudaMalloc(&d_ye_ref, static_cast<size_t>(top_k) * D * sizeof(float)), "malloc f yer");
+    check_cu(cudaMalloc(&d_ye_got, static_cast<size_t>(top_k) * D * sizeof(float)), "malloc f yeg");
+
+    check_cu(cudaMemcpy(d_sec4, h_sec4.data(), h_sec4.size(), cudaMemcpyHostToDevice), "H2D f sec4");
+    check_cu(cudaMemcpy(d_desc, hd.data(), E * sizeof(strata::q4lite::ExpertDesc), cudaMemcpyHostToDevice), "H2D f desc");
+    check_cu(cudaMemcpy(d_idx, h_idx.data(), top_k * sizeof(int), cudaMemcpyHostToDevice), "H2D f idx");
+    check_cu(cudaMemset(d_ctr, 0, 32 * sizeof(int)), "zero f ctr");
+    check_cu(cudaMemcpy(d_s512, h_s512.data(), I, cudaMemcpyHostToDevice), "H2D f s512");
+    check_cu(cudaMemcpy(d_x, h_x.data(), D * sizeof(float), cudaMemcpyHostToDevice), "H2D f x");
+
+    odce8_3b_predecode_p5(d_sec4 + sx_b, 2 * I, D, d_hot_gu, 0);
+    odce8_3b_predecode_p5(d_sec4 + sx_b + wgu3_b, D, I, d_hot_dn, 0);
+    const int8_t* h_hgu[2] = {reinterpret_cast<const int8_t*>(d_hot_gu), nullptr};
+    const int8_t* h_hdn[2] = {reinterpret_cast<const int8_t*>(d_hot_dn), nullptr};
+    check_cu(cudaMemcpy(d_hgu_tab, h_hgu, sizeof(h_hgu), cudaMemcpyHostToDevice), "H2D f hgutab");
+    check_cu(cudaMemcpy(d_hdn_tab, h_hdn, sizeof(h_hdn), cudaMemcpyHostToDevice), "H2D f hdntab");
+
+    moe_gu(d_sec4, d_desc, 0, d_idx, 1, top_k, E, D, I, d_x, false, d_gu, 0, nullptr, d_hgu_tab, 5);
+    odce8_moe_act(d_gu, d_s512, d_act, false, 1, top_k, I, 0);
+    moe_dn(d_sec4, d_desc, 0, d_idx, 1, top_k, E, D, I, d_act, false, d_ye_ref, 0, nullptr, d_hdn_tab, 5);
+    odce8_moe_experts_fused(d_sec4, d_desc, 0, d_idx, top_k, D, I, d_x, d_s512, d_gu, d_ye_got, d_ctr, nullptr, d_hgu_tab, d_hdn_tab, 5, 0);
+    if (!check_cu(cudaDeviceSynchronize(), "sync f parity")) return false;
+
+    std::vector<float> h_ref(static_cast<size_t>(top_k) * D), h_got(static_cast<size_t>(top_k) * D);
+    check_cu(cudaMemcpy(h_ref.data(), d_ye_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H f ref");
+    check_cu(cudaMemcpy(h_got.data(), d_ye_got, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H f got");
+    const float diff = max_abs_diff(h_ref, h_got);
+    std::printf("[Test I odce8_fused_p5] max_abs_diff = %.6e\n", diff);
+
+    cudaFree(d_sec4); cudaFree(d_hot_gu); cudaFree(d_hot_dn); cudaFree(d_hgu_tab); cudaFree(d_hdn_tab);
+    cudaFree(d_desc); cudaFree(d_idx); cudaFree(d_ctr); cudaFree(d_s512);
+    cudaFree(d_x); cudaFree(d_gu); cudaFree(d_act); cudaFree(d_ye_ref); cudaFree(d_ye_got);
+    return diff < 1e-4f;
+}
+
+static bool test_s8k_to_s6k_roundtrip() {
+    const size_t n_sb = 16;
+    std::vector<uint8_t> src(n_sb * 262), dst(n_sb * 198);
+    std::vector<float> orig(n_sb * 256), recon(n_sb * 256);
+    for (size_t s = 0; s < n_sb; ++s) {
+        uint8_t* p = src.data() + s * 262;
+        const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.02f);
+        std::memcpy(p, &dh, 2);
+        const float d = strata::q4lite::q4_fp16_to_f32(dh);
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t u = static_cast<uint8_t>(120 + 35 * g);
+            p[2 + g] = u;
+            const float eff = d * (static_cast<float>(u) / 255.0f);
+            for (int i = 0; i < 64; ++i) {
+                const int8_t q = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrintf(randf(60.0f))))));
+                p[6 + g * 64 + i] = static_cast<uint8_t>(q);
+                orig[s * 256 + g * 64 + i] = static_cast<float>(q) * eff;
+            }
+        }
+    }
+    strata::q4lite::reencode_s8k_to_s6k(src.data(), dst.data(), n_sb);
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* p = dst.data() + s * 198;
+        uint16_t dh = 0;
+        std::memcpy(&dh, p, 2);
+        const float d = strata::q4lite::q4_fp16_to_f32(dh);
+        const uint8_t* pl = p + 6;
+        const uint8_t* ph = pl + 128;
+        for (int g = 0; g < 4; ++g) {
+            const float eff = d * (static_cast<float>(p[2 + g]) / 255.0f);
+            for (int i = 0; i < 64; ++i) {
+                const int idx = g * 64 + i;
+                const uint8_t b = pl[idx >> 1];
+                const int lo = (idx & 1) ? (b >> 4) : (b & 0x0F);
+                const int hi = (ph[idx >> 2] >> ((idx & 3) * 2)) & 3;
+                const int q = lo | (hi << 4);
+                recon[s * 256 + idx] = (static_cast<float>(q) - 31.5f) * eff;
+            }
+        }
+    }
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        dot += double(orig[i]) * double(recon[i]);
+        n0 += double(orig[i]) * double(orig[i]);
+        n1 += double(recon[i]) * double(recon[i]);
+    }
+    const double cos = dot / std::sqrt(n0 * n1);
+    std::printf("[Test J reencode_s8k_to_s6k] cosine = %.6f\n", cos);
+    return cos > 0.9995;
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +696,9 @@ int main() {
     ok = ok && test_rht_q8_and_lut();
     ok = ok && test_odce8_3b_hot_cache_parity();
     ok = ok && test_s8k_to_s4k_roundtrip();
+    ok = ok && test_odce8_3b_hot_cache_p5_parity();
+    ok = ok && test_odce8_fused_parity();
+    ok = ok && test_s8k_to_s6k_roundtrip();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }
