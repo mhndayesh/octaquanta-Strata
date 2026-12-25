@@ -130,8 +130,16 @@ int lut_mode() {
     return m;
 }
 
+constexpr size_t tab_bytes(int C) { return (C == 1 || C == 7 || C == 11) ? 2048 : 0; }
+constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : 1; }
+
 template <int C, int L = 0>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
+    if constexpr (C == 11) {
+        for (int i = tid; i < 512; i += nt) s_tab[i] = c_e8p12_tab[i];
+        __syncthreads();
+        return;
+    }
     if constexpr (L == 0) {
         if constexpr (C == 7) {
             for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
@@ -251,10 +259,12 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint32_t v = ld16(blk + 6 + 2 * lane);
         const uint32_t idx = v & 0xFFu, flags = v >> 8;
         const uint32_t sg7 = flags & 0x7Fu;
-        const uint32_t bit7 = (static_cast<uint32_t>(__popc(sg7)) ^ static_cast<uint32_t>(c_e8p12_par[idx])) & 1u;
+        const uint32_t raw0 = tab[idx * 2];
+        const uint32_t m1 = tab[idx * 2 + 1] << 1;
+        const uint32_t par = raw0 >> 31;
+        const uint32_t m0 = (raw0 & 0x7FFFFFFFu) << 1;
+        const uint32_t bit7 = (static_cast<uint32_t>(__popc(sg7)) ^ par) & 1u;
         const uint32_t sg = sg7 | (bit7 << 7);
-        const uint32_t m0 = c_e8p12_tab[idx * 2] << 1;
-        const uint32_t m1 = c_e8p12_tab[idx * 2 + 1] << 1;
         const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         const uint32_t q0 = swar_sub4(m0 ^ n0, n0);
@@ -267,9 +277,9 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
             w1 = q1 + 0x01010101u;
         }
     } else if constexpr (C == 12) {
-        qtip_decode_lane_i8(5, blk + 6, lane, c_qtip_lut, w0, w1);
+        qtip_decode_lane_i8_t<5>(blk + 6, lane, c_qtip_lut, w0, w1);
     } else if constexpr (C == 13) {
-        qtip_decode_lane_i8(6, blk + 6, lane, c_qtip_lut, w0, w1);
+        qtip_decode_lane_i8_t<6>(blk + 6, lane, c_qtip_lut, w0, w1);
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -489,7 +499,7 @@ __device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpr
 // of k_act, once per block and expert) and streams its rows.  The last block to leave resets the queue and the counters.
 template <int C, int L = 0>
 __device__ __forceinline__ void ensure_tab(int& kind, uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
-    constexpr int want = (C == 1) ? 1 : (C == 7) ? 7 : 0;
+    constexpr int want = (C == 1) ? 1 : (C == 7) ? 7 : (C == 11) ? 11 : 0;
     if constexpr (want != 0) {
         if (kind != want) {
             __syncthreads();   // nobody may still read the old table
@@ -978,9 +988,9 @@ template <int C>
 constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 #if defined(STRATA_USE_HIP)
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
-    return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+    return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + tab_bytes(C) + tn * 4 + vx;
 #else
-    return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+    return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + tab_bytes(C) + tn * 4 + vx;
 #endif
 }
 
@@ -1023,7 +1033,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     __half* Xl = Xh + TN * kTcLd;
     __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xm + ((MODE & 1) ? TN * kTcLd : 0));
-    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + tab_bytes(C));
     float* Cb = reinterpret_cast<float*>(smem);   // the weight tile again, after the last group
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM;
@@ -1153,7 +1163,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     __half* Xl = Xh + TN * kTcLd;
     __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xm + ((MODE & 1) ? TN * kTcLd : 0));
-    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + tab_bytes(C));
     float* Cb = reinterpret_cast<float*>(smem);   // the staging area and the weight tile again, after the last group
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM;
@@ -1487,7 +1497,10 @@ bool moe_init(int device) {
     if (ok) {
         uint8_t cb12[2048], par12[256];
         build_e8p12_codebook(cb12, par12);
-        ok = cudaMemcpyToSymbol(c_e8p12_tab, cb12, 2048) == cudaSuccess &&
+        uint32_t cb12_packed[512];
+        std::memcpy(cb12_packed, cb12, 2048);
+        for (int i = 0; i < 256; ++i) cb12_packed[i * 2] |= (static_cast<uint32_t>(par12[i] & 1u) << 31);
+        ok = cudaMemcpyToSymbol(c_e8p12_tab, cb12_packed, 2048) == cudaSuccess &&
              cudaMemcpyToSymbol(c_e8p12_par, par12, 256) == cudaSuccess &&
              cudaMemcpyToSymbol(c_qtip_lut, kQtipGaussLutI8, 256) == cudaSuccess;
     }

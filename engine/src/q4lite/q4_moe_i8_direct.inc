@@ -363,7 +363,7 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
                                           int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out,
                                           const uint32_t* __restrict__ e8p) {
 #if defined(__GFX11__) || defined(__GFX12__)
-    __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
+    __shared__ __align__(16) uint32_t s_tab[tab_u32(C)];
     const ExpertDesc d = desc[layer_base + e];
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;

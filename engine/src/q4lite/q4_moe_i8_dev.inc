@@ -102,14 +102,14 @@ __device__ __forceinline__ const uint8_t* tc8_stage_row(const uint8_t* stage, co
 }
 template <int C, int NST = Q4I8_NST, bool CP16 = false>
 constexpr size_t tc8_smem_bytes(int ns, int tn) {
-    return NST * Tc8Stage<C, CP16>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
+    return NST * Tc8Stage<C, CP16>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + tab_bytes(C) + tn * 4;
 }
 
 // x [n_groups * 64] floats -> NS int8 slices q1 / q2 [n_groups * 64] and sc [n_groups] (x ~ sc * (q1 * 254 + q2), or sc * q1).  One warp per 64-group.
 #else   // HIP: no staging buffers (the weights are decoded from global memory); the epilogue tile Cb aliases the start of the area
 template <int C>
 constexpr size_t tc8_smem_bytes(int ns, int tn) {
-    const size_t main = kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
+    const size_t main = kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + tab_bytes(C) + tn * 4;
     const size_t cb = static_cast<size_t>(tn) * kTcCl * 4;
     return main > cb ? main : cb;
 }
@@ -148,7 +148,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
     uint8_t* X1 = Ws + kTcM * kI8Ld;
     uint8_t* X2 = X1 + TN * kI8Ld;
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(X1 + NS * TN * kI8Ld);
-    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + tab_bytes(C));
     float* Cb = reinterpret_cast<float*>(smem);   // the staging area and the weight tile again, after the last group
     P_INIT();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -383,7 +383,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
     uint8_t* X1 = Ws + kTcM * kI8Ld;
     uint8_t* X2 = X1 + TN * kI8Ld;
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(X1 + NS * TN * kI8Ld);
-    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + tab_bytes(C));
     float* Cb = reinterpret_cast<float*>(smem);   // the weight tile again, after the last group
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM;

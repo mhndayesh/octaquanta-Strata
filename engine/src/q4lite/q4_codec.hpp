@@ -498,15 +498,58 @@ Q4_HD inline uint32_t qtip_get_edge_k6(const uint8_t* pl, int t) {
     return (v >> (6 * r)) & 0x3Fu;
 }
 
-Q4_HD inline void qtip_decode_lane_i8(int K, const uint8_t* pl, int lane, const int8_t* lut, uint32_t& w0, uint32_t& w1) {
-    const int t0 = lane * 4;
+Q4_HD inline uint32_t qtip_ld16(const uint8_t* p) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p));
+#else
+    uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    return static_cast<uint32_t>(v);
+#endif
+}
+
+template <int K>
+Q4_HD inline void qtip_decode_lane_i8_t(const uint8_t* pl, int lane, const int8_t* lut, uint32_t& w0, uint32_t& w1) {
     uint32_t e[6];
-    if (K == 5) {
-        for (int i = 0; i < 6; ++i) e[i] = qtip_get_edge_k5(pl, t0 + i - 2);
+    if constexpr (K == 5) {
+        uint32_t win;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint32_t w_lo = qtip_ld16(pl + h0 * 2) | (qtip_ld16(pl + h0 * 2 + 2) << 16);
+            if (sh <= 2) {
+                win = (w_lo >> sh) & 0x3FFFFFFFu;
+            } else {
+                const uint32_t w_hi = qtip_ld16(pl + h0 * 2 + 4);
+                win = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFFFFFFu;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
     } else {
-        for (int i = 0; i < 6; ++i) e[i] = qtip_get_edge_k6(pl, t0 + i - 2);
+        uint64_t win64;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win64 = static_cast<uint64_t>(u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint64_t raw =
+                static_cast<uint64_t>(qtip_ld16(pl + h0 * 2)) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 2)) << 16) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 4)) << 32);
+            win64 = raw >> sh;
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = static_cast<uint32_t>((win64 >> (6 * i)) & 0x3FULL);
     }
     uint32_t lo = 0u, hi = 0u;
+#pragma unroll
     for (int s = 0; s < 4; ++s) {
         const uint32_t prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
         const uint32_t u = (prev_s << K) | e[s + 2];
@@ -518,6 +561,11 @@ Q4_HD inline void qtip_decode_lane_i8(int K, const uint8_t* pl, int lane, const 
     }
     w0 = lo;
     w1 = hi;
+}
+
+Q4_HD inline void qtip_decode_lane_i8(int K, const uint8_t* pl, int lane, const int8_t* lut, uint32_t& w0, uint32_t& w1) {
+    if (K == 5) qtip_decode_lane_i8_t<5>(pl, lane, lut, w0, w1);
+    else        qtip_decode_lane_i8_t<6>(pl, lane, lut, w0, w1);
 }
 
 }  // namespace strata::q4lite

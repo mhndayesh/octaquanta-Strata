@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
                                                       const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1,
                                                       const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p, int min_nt = 0) {
 #if defined(__GFX11__)
-    __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
+    __shared__ __align__(16) uint32_t s_tab[tab_u32(C)];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], jt = tile_j[tile];
