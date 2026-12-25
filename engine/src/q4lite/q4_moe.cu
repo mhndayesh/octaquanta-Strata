@@ -1902,7 +1902,6 @@ void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
 
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
                 cudaStream_t s, const int8_t* const* odce8_hot, int odce8_hot_bits) {
-    (void)odce8_hot_bits;
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)
@@ -1919,7 +1918,6 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
                 cudaStream_t s, const int8_t* const* odce8_hot, int odce8_hot_bits) {
-    (void)odce8_hot_bits;
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)

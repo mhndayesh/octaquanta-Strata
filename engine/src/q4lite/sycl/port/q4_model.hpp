@@ -114,6 +114,9 @@ public:
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes
     HcWeights mixer;                 // final hyper_connection_mixer (no inject)
     const uint8_t* d_sec4 = nullptr;
+    bool odce8_rht = false;          // ODCE8 Voronoi E8 codes 9/10 with Kronecker RHT signs
+    const int8_t* d_rht_signs_2048 = nullptr;
+    const int8_t* d_rht_signs_512 = nullptr;
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;

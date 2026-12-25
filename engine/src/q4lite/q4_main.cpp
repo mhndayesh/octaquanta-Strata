@@ -305,6 +305,17 @@ int encode_image_mode(const Opts& o) {
     std::printf("encoded %s: %d x %d tokens (%d), %.0f ms (%s; first call includes the weight upload)\n", o.encode_image.c_str(), gw, gh, gh * gw, ms, v.backend().c_str());
     return 0;
 }
+static uint64_t odce8_hot_cache_margin(uint64_t reserve, uint64_t free_bytes, bool is_secondary) {
+#ifdef _WIN32
+    const uint64_t floor_b = is_secondary
+        ? std::min<uint64_t>(6144ull << 20, free_bytes / 2)   // 6.0 GiB on 16 GB+ WDDM display GPU, scaled for 8-12 GB cards
+        : std::min<uint64_t>(2560ull << 20, free_bytes / 3);  // 2.5 GiB on 16 GB+ WDDM GPU 0
+#else
+    (void)free_bytes;
+    const uint64_t floor_b = is_secondary ? (1536ull << 20) : (1024ull << 20);
+#endif
+    return std::max<uint64_t>(reserve, floor_b);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -708,7 +719,7 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        if (!model.build_odce8_hot_cache(plan.order, std::max<uint64_t>(reserve, 2560ull << 20), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
+        if (!model.build_odce8_hot_cache(plan.order, odce8_hot_cache_margin(reserve, freeb, false), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
@@ -786,7 +797,7 @@ int main(int argc, char** argv) {
         if (!std::getenv("STRATA_Q4_NO_PACK") && (allow_host_pack2 || model2.experts_host == 0) && !model2.build_packed_s8(reserve2, err)) {
             std::fprintf(stderr, "pack(gpu2): %s\n", err.c_str()); return 1;
         }
-        if (!model2.build_odce8_hot_cache(plan2.order, std::max<uint64_t>(reserve2, 6144ull << 20), err)) { std::fprintf(stderr, "odce8 hot cache(gpu2): %s\n", err.c_str()); return 1; }
+        if (!model2.build_odce8_hot_cache(plan2.order, odce8_hot_cache_margin(reserve2, freeb2, true), err)) { std::fprintf(stderr, "odce8 hot cache(gpu2): %s\n", err.c_str()); return 1; }
         std::printf("q4lite 2-GPU total: %d/%d experts in VRAM (%d host)\n",
                     model.experts_vram + model2.experts_vram, model.cfg.n_layers * model.cfg.n_exp,
                     model.experts_host + model2.experts_host);

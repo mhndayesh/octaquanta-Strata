@@ -11,7 +11,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constexpr int sk_sb_bytes(int c) { return c == 1 ? 58 : c == 2 || c == 7 ? 70 : c == 3 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+constexpr int sk_sb_bytes(int c) { return c == 1 ? 58 : c == 2 || c == 7 || c == 10 ? 70 : c == 3 || c == 9 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
 
 constant char TRIT_LUT[256 * 5] = {
     -1, -1, -1, -1, -1,
@@ -531,6 +531,62 @@ constant uchar E8P_TAB[2048] = {
     0, 0, 0, 0, 0, 2, 2, 4,   // 255
 };
 
+// Exact ODCE8 Voronoi E8/8E8 (code 9, 3-bit) & E8/4E8 (code 10, 2-bit) lattice decoders.
+// Returns q = 2 * p[i] (signed integers) matching q4_codec.hpp odce8_decode_{3,2}bytes_i8.
+inline void odce8_nearest_d8_msl(thread const float* x, thread float* z) {
+    float sum_z = 0.0f, max_ad = -1.0f, max_d = 0.0f;
+    int max_i = 0;
+    for (int i = 0; i < 8; ++i) {
+        const float zi = rint(x[i]);
+        const float d = x[i] - zi;
+        const float ad = fabs(d);
+        z[i] = zi;
+        sum_z += zi;
+        if (ad > max_ad) { max_ad = ad; max_i = i; max_d = d; }
+    }
+    if (int(rint(sum_z)) & 1) z[max_i] += (max_d >= 0.0f) ? 1.0f : -1.0f;
+}
+
+inline void odce8_nearest_e8_msl(thread const float* x, thread float* p) {
+    float p1[8], p2[8], xm[8];
+    odce8_nearest_d8_msl(x, p1);
+    for (int i = 0; i < 8; ++i) xm[i] = x[i] - 0.5f;
+    odce8_nearest_d8_msl(xm, p2);
+    float d1 = 0.0f, d2 = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        p2[i] += 0.5f;
+        const float e1 = x[i] - p1[i], e2 = x[i] - p2[i];
+        d1 += e1 * e1; d2 += e2 * e2;
+    }
+    for (int i = 0; i < 8; ++i) p[i] = (d1 <= d2) ? p1[i] : p2[i];
+}
+
+inline void odce8_decode_3bytes_f(uchar b0, uchar b1, uchar b2, thread float* out8) {
+    const uint bits = uint(b0) | (uint(b1) << 8) | (uint(b2) << 16);
+    const float u0 = float(bits & 7u), u1 = float((bits >> 3) & 7u), u2 = float((bits >> 6) & 7u), u3 = float((bits >> 9) & 7u);
+    const float u4 = float((bits >> 12) & 7u), u5 = float((bits >> 15) & 7u), u6 = float((bits >> 18) & 7u), u7 = float((bits >> 21) & 7u);
+    const float h = 0.5f * u7;
+    float q[8], q8[8], c[8];
+    q[0] = (2.0f * u0 - u1) + h; q[1] = (u1 - u2) + h; q[2] = (u2 - u3) + h; q[3] = (u3 - u4) + h;
+    q[4] = (u4 - u5) + h; q[5] = (u5 - u6) + h; q[6] = u6 + h; q[7] = h;
+    for (int i = 0; i < 8; ++i) q8[i] = q[i] * 0.125f;
+    odce8_nearest_e8_msl(q8, c);
+    for (int i = 0; i < 8; ++i) out8[i] = rint(2.0f * (q[i] - 8.0f * c[i]));
+}
+
+inline void odce8_decode_2bytes_f(uchar b0, uchar b1, thread float* out8) {
+    const uint bits = uint(b0) | (uint(b1) << 8);
+    const float u0 = float(bits & 3u), u1 = float((bits >> 2) & 3u), u2 = float((bits >> 4) & 3u), u3 = float((bits >> 6) & 3u);
+    const float u4 = float((bits >> 8) & 3u), u5 = float((bits >> 10) & 3u), u6 = float((bits >> 12) & 3u), u7 = float((bits >> 14) & 3u);
+    const float h = 0.5f * u7;
+    float q[8], q4[8], c[8];
+    q[0] = (2.0f * u0 - u1) + h; q[1] = (u1 - u2) + h; q[2] = (u2 - u3) + h; q[3] = (u3 - u4) + h;
+    q[4] = (u4 - u5) + h; q[5] = (u5 - u6) + h; q[6] = u6 + h; q[7] = h;
+    for (int i = 0; i < 8; ++i) q4[i] = q[i] * 0.25f;
+    odce8_nearest_e8_msl(q4, c);
+    for (int i = 0; i < 8; ++i) out8[i] = rint(2.0f * (q[i] - 4.0f * c[i]));
+}
+
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload `pl` (even byte address) as floats, the code's centre removed
 template <int CODE>
 inline void sk_load8(device const uchar* pl, int idx0, thread float* q) {
@@ -542,6 +598,16 @@ inline void sk_load8(device const uchar* pl, int idx0, thread float* q) {
             q[2 * i] = float(c.x);
             q[2 * i + 1] = float(c.y);
         }
+        return;
+    }
+    if (CODE == 9) {
+        const int grp = idx0 >> 3;
+        odce8_decode_3bytes_f(pl[3 * grp], pl[3 * grp + 1], pl[3 * grp + 2], q);
+        return;
+    }
+    if (CODE == 10) {
+        const int grp = idx0 >> 3;
+        odce8_decode_2bytes_f(pl[2 * grp], pl[2 * grp + 1], q);
         return;
     }
     if (CODE == 7) {
@@ -668,3 +734,5 @@ SK_INST(5, 1) SK_INST(5, 4) SK_INST(5, 16)
 SK_INST(6, 1) SK_INST(6, 4) SK_INST(6, 16)
 SK_INST(7, 1) SK_INST(7, 4) SK_INST(7, 16)
 SK_INST(8, 1) SK_INST(8, 4) SK_INST(8, 16)
+SK_INST(9, 1) SK_INST(9, 4) SK_INST(9, 16)
+SK_INST(10, 1) SK_INST(10, 4) SK_INST(10, 16)

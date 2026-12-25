@@ -1,0 +1,113 @@
+# OctaQuanta (`ODCE8`) — Cross-Vendor Strata Standard
+
+Canonical specification, backend support matrix, build instructions, runtime flags, and verification status for **`ODCE8`** (2-bit/3-bit E8 Voronoi lattice quantization + Kronecker RHT) across all 4 Strata GPU backends (**NVIDIA CUDA**, **AMD ROCm/HIP**, **Intel Arc SYCL**, **Apple Silicon Metal**) and **CPU offload** (**x86-64 AVX2 / AVX-512**, **ARM64 NEON / scalar**).
+
+---
+
+## 1. Binary & Math Specification (`.strata v1.1`)
+
+| Field | `ODCE8_3B` (code **`9`**) | `ODCE8_2B` (code **`10`**) |
+|---|---:|---:|
+| Lattice | Nested `E8 / 8E8` (8D Voronoi) | Nested `E8 / 4E8` (8D Voronoi) |
+| Effective bits/weight | `3.03125 bpw` (`3.1875` w/ header) | `2.03125 bpw` (`2.1875` w/ header) |
+| Superblock size (256 weights) | **`102 B`** (`6 B` hdr + `32 × 3 B`) | **`70 B`** (`6 B` hdr + `32 × 2 B`) |
+| Header layout | `fp16 D` + `4 × u8 sub-scales u[0..3]` (one per 64 weights) | Same |
+| Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same |
+| Exact integer range (`2 * p[i]`) | **`[-15 .. +14]`** (30 unique ints) | **`[-8 .. +8]`** |
+| `code_signed(code)` | `true` | `true` |
+| `S_xd` scaling | **None** (zero `S_xd` division) | **None** |
+| Required manifest tensors | `odce8.rht_signs.2048` (`2048 B` `int8`), `odce8.rht_signs.512` (`512 B` `int8`) | Same |
+
+### Execution Flow (Identical Across All Backends)
+1. **Input rotation:** `x_r = RHT(x, signs_2048)` (`inv = 0`, normalized by `1 / sqrt(2048)`).
+2. **Gate + Up:** `gu = W_gu @ x_r` (per-expert code `9` or `10`, no `S_xd`).
+3. **Activation + re-rotation:** `a = RHT(SiLU(RHT_inv(gate, signs_512)) * RHT_inv(up, signs_512), signs_512)`.
+4. **Down:** `y_e = W_dn @ a` (per-expert code `9` or `10`).
+5. **Output un-rotation + combine:** `y = sum_k w_k * RHT_inv(y_e, signs_2048) + sigmoid(sg) * y_shared`.
+
+### Standard Companion Formats
+- **Bit-exact 5-bit hot-expert VRAM cache (`STRATA_ODCE8_HOT_BITS=5`, default):** Packs `ODCE8_3B` (`[-15..+14]`) with **bias `+16`** (`[1..30] ⊂ [0..31]`) into **`160 B / 256 weights`** (`1.875 MiB/expert` vs `3.00 MiB/expert` for `int8`). Verified **`0.000000e+00`** max abs diff (`Test H`).
+- **External `STRP v1` profile (`terminal/data/qwen4_strp_ranks.bin`):** Ranks hot experts per layer for VRAM placement and hot-cache pre-decoding.
+- **`Q4-MALL` MTP draft head (`--mtp-q4` / `STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1`):** Compresses MTP draft weights from `203.4 MiB` (`fp32`) to **`28.7 MiB`**, fitting inside L3/Infinity Cache.
+- **1-GPU `gdn_s4` trunk compaction (`STRATA_Q4_TRUNK_COMPACT=gdn_s4`):** Opt-in load-time compaction keeping `hyper_connection` and `shared_expert` in `S8_K` while shrinking GDN trunk projections to fit all `10,240/10,240` full-3-bit experts on a single 16 GB GPU (`16/16`, `0 loops`).
+
+---
+
+## 2. 4-Vendor + CPU Support & Verification Matrix
+
+| Platform / Vendor | Backend Path | Architectures | Codes `9/10` | `RHT` + `odce8_moe_act` | 5-bit Hot Cache | Status on This Host |
+|---|---|---|:---:|:---:|:---:|---|
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ | ✅ default (`5`) | **LIVE-VERIFIED** on Dual 16 GB RX 9070 XT (`gfx1201`, Tests A–K `ALL PASS`, 16-prompt `16/16`) |
+| **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ (`odce8_rht_cpu`) | N/A | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
+| **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_tc8_unified`, `k_gemv`, `k_grouped`) | ✅ | ✅ default (`5`) | **CODE-AUDITED / CI-READY** *(fixed missing `9/10` in `q4_moe_unified_prefill.cuh`; `nvcc` not installed locally)* |
+| **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 float/Q8 `dp4a`, grouped, XMX) | ✅ (SYCL `local_accessor`) | N/A *(direct decode)* | **HOST C++20 VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
+| **Apple Silicon Metal** | `engine/metal/` (`sk_codes.metal`, `q4m_moe.metal`, `q4m_mm.metal`) | M1–M5 (Apple GPU + Neural Accel.) | ✅ (pure-MSL exact E8 Voronoi) | ✅ (`q4m_odce8_rht`, `q4m_odce8_moe_act`) | N/A *(unified memory)* | **STATIC-AUDITED** *(requires macOS / Xcode Metal toolchain)* |
+| **ARM64 CPU** | `q4_moe_cpu.cpp` | NEON / scalar | ✅ | ✅ (`odce8_rht_cpu`) | N/A | **PORTABLE C++20** *(no ARM intrinsics required)* |
+
+---
+
+## 3. Build Commands
+
+### AMD ROCm / HIP (Windows & Linux)
+```bash
+# Windows (recommended wrapper initializes vcvars64 + ROCm SDK):
+native_strata\build_q4lite_hip.bat strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test
+
+# Linux:
+cmake -S engine/src/q4lite -B build-q4lite-hip -G Ninja -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1201"
+cmake --build build-q4lite-hip --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j
+```
+
+### NVIDIA CUDA (Linux & Windows)
+```bash
+cmake -S engine/src/q4lite -B build-q4lite-cuda -G Ninja -DQ4LITE_CUDA_ARCH="86;89;90;120" -DQ4LITE_BW_Q4=ON
+cmake --build build-q4lite-cuda --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j
+```
+
+### Intel Arc SYCL (oneAPI `icx` / Level Zero)
+```bash
+cmake -S engine/src/q4lite/sycl/port -B build-q4lite-sycl -G Ninja \
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx \
+  -DQ4LITE_SYCL=ON -DQ4LITE_SYCL_TARGETS=intel_gpu_bmg_g31
+cmake --build build-q4lite-sycl --target strata-q4-lite -j
+```
+
+### Apple Silicon Metal (macOS)
+Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.yml`) and run `sk_codes_parity` (now tests codes `1..10`). Pass the companion `.strata` experts file via GGUF key `qwen4exp.strata_experts` and include `odce8.rht_signs.2048` (`2048 B`) + `odce8.rht_signs.512` (`512 B`) tensors in the GGUF.
+
+---
+
+## 4. Recommended Runtime Flags & Environment Variables
+
+| Variable / Flag | Default | Purpose |
+|---|---:|---|
+| `STRATA_ODCE8_HOT_BITS` | **`5`** | Exact 5-bit packed `ODCE8_3B` hot-expert VRAM cache (`8` = legacy `int8`) |
+| `STRATA_ODCE8_HOT_CACHE_MB` | `auto` | Hot-cache VRAM budget (`0` = disable) |
+| `STRATA_ODCE8_HOT_STATS` | `0` | Set `1` to print per-GPU atomic hit/miss rate on exit |
+| `STRATA_Q4_PACK_S8` / `--pack-s8` | `0` | Enable packed S8 trunk GEMVs (**recommended `1`** — `+25–30%` throughput) |
+| `STRATA_Q4_ONE_STREAM` / `--one-stream` | `0` | Single-stream decode (**recommended `1`** on RDNA4) |
+| `STRATA_Q4_MTP_BITS=4` + `STRATA_Q4_MTP_HEAD_Q4=1` | off | `Q4-MALL` MTP draft head (`28.7 MiB`, fits L3/Infinity Cache) |
+| `STRATA_Q4_TRUNK_COMPACT` | off | Opt-in 1-GPU full-3-bit compaction: `gdn_s4` (**16/16 verified**), `s4`, `s6` |
+| `--gpu2 <dev> --split-layer 24` | `-1` (auto **`24`** on 40L) | CPU-staged zero-P2P 2-GPU whole-layer pipeline |
+| `--embed-host off` | auto | Keep `embed_tokens` in VRAM on 2-GPU setups (`+5.3%` decode) |
+| `STRATA_ODCE8_FUSED` | **`0`** | Persistent fused kernel (regressed `-51%`/`-66%` on RDNA4 — keep `0`) |
+| `STRATA_Q4_GRAPH` | **`0`** | HIP Graph capture (diverges at token 2 on `odce8_rht` — keep `0`) |
+
+### OS-Aware VRAM Safety Margins (`odce8_hot_cache_margin`)
+- **Windows (`_WIN32` WDDM):**
+  - Primary / GPU 0: `min(2.5 GiB, free / 3)`
+  - Secondary / Display GPU 1: `min(6.0 GiB, free / 2)` (prevents WDDM desktop eviction/blinks)
+- **Linux / macOS:**
+  - Primary / GPU 0: `1.0 GiB`
+  - Secondary / GPU 1: `1.5 GiB`
+
+---
+
+## 5. Verified Benchmark Reference (Dual 16 GB AMD RX 9070 XT, `T-017`)
+
+| Model & Setup | 16-Prompt *(loops)* | **Prefill** *(reading, `pp512`)* | **Decode** *(typing, `tg128`)* | **Avg 16-Prompt Decode** *(peak)* | Hot-Cache Hit Rate |
+|---|---:|---:|---:|---:|---|
+| **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** *(153.10 peak)* | `359` exp (`14.30%`) |
+| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** *(116.40 peak)* | `2,143+1,812` exp (`48.75%/62.28%`) |
+| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` *(plain)* | **16/16** (`0`) | **1,782.56 t/s** | **76.49 t/s** | **76.47 t/s** | `2,143+1,812` exp (`47.75%/61.73%`) |
+| **`v2_int8`** (`OQ3_HQ`), 1 GPU `gdn_s4` (`10,240/0` VRAM) | **16/16** (`0`) | **1,801.24 t/s** | **84.85 t/s** | **86.59 t/s** | `0` *(all in VRAM)* |

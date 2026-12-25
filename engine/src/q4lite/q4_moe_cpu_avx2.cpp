@@ -120,6 +120,26 @@ static void unpack_sb_transposed(int code, const uint8_t* pl, const Rdna23Tables
             for (int j = 0; j < 8; ++j) qt[j][l] = static_cast<int8_t>(p[j]);
         }
         break;
+    case 9:
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_3bytes_i8(pl[3 * l], pl[3 * l + 1], pl[3 * l + 2], w0, w1);
+            for (int j = 0; j < 4; ++j) {
+                qt[j][l] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                qt[4 + j][l] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+            }
+        }
+        break;
+    case 10:
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_2bytes_i8(pl[2 * l], pl[2 * l + 1], w0, w1);
+            for (int j = 0; j < 4; ++j) {
+                qt[j][l] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                qt[4 + j][l] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+            }
+        }
+        break;
     default:
         for (int j = 0; j < 8; ++j)
             for (int l = 0; l < 32; ++l) qt[j][l] = 0;

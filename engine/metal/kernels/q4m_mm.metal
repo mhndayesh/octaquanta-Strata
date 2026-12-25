@@ -122,6 +122,8 @@ kernel void q4m_mm_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 5: qm_gu_body<5, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
         case 6: qm_gu_body<6, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
         case 7: qm_gu_body<7, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 9: qm_gu_body<9, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 10: qm_gu_body<10, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
         default: qm_gu_body<8, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
     }
 }
@@ -221,6 +223,8 @@ kernel void q4m_mm_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 5: qm_dn_body<5, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
         case 6: qm_dn_body<6, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
         case 7: qm_dn_body<7, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 9: qm_dn_body<9, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 10: qm_dn_body<10, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
         default: qm_dn_body<8, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
     }
 }

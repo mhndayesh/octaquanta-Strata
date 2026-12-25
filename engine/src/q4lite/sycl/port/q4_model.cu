@@ -424,6 +424,36 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         gpu::moe_init(opt.device);
     }
 
+    // Load ODCE8 Kronecker RHT sign vectors if present in Section 1 manifest
+    if (const TensorInfo* s2048 = f.man().find("odce8.rht_signs.2048")) {
+        const TensorInfo* s512 = f.man().find("odce8.rht_signs.512");
+        if (!s512 || s2048->bytes != 2048 || s512->bytes != 512) {
+            err = "odce8_rht manifest requires odce8.rht_signs.2048 (2048 B) and odce8.rht_signs.512 (512 B)";
+            cudaFreeHost(st);
+            return false;
+        }
+        std::vector<uint8_t> r2048, r512;
+        if (!f.read_tensor(*s2048, 1, r2048, err) || !f.read_tensor(*s512, 1, r512, err)) {
+            cudaFreeHost(st);
+            return false;
+        }
+        void *p2048 = nullptr, *p512 = nullptr;
+        if (cudaMalloc(&p2048, 2048) != cudaSuccess || cudaMalloc(&p512, 512) != cudaSuccess) {
+            if (p2048) cudaFree(p2048);
+            if (p512) cudaFree(p512);
+            err = "cudaMalloc failed for ODCE8 RHT signs";
+            cudaFreeHost(st);
+            return false;
+        }
+        cudaMemcpy(p2048, r2048.data(), 2048, cudaMemcpyHostToDevice);
+        cudaMemcpy(p512, r512.data(), 512, cudaMemcpyHostToDevice);
+        packed_bufs_.push_back(p2048);
+        packed_bufs_.push_back(p512);
+        d_rht_signs_2048 = static_cast<const int8_t*>(p2048);
+        d_rht_signs_512 = static_cast<const int8_t*>(p512);
+        odce8_rht = true;
+    }
+
     if (opt.load_experts) {
         std::string d_err;
         if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; cudaFreeHost(st); return false; }
@@ -735,6 +765,9 @@ void GpuModel::release() {
     h_embed = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
+    odce8_rht = false;
+    d_rht_signs_2048 = nullptr;
+    d_rht_signs_512 = nullptr;
     trunk_bytes = expert_bytes = expert_vram_bytes = expert_host_bytes = 0;
     experts_vram = experts_host = 0;
     est_h2d_mb_per_tok = 0.0;

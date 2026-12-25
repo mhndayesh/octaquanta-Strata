@@ -1,6 +1,7 @@
 // q4_odce8_gpu_test.cpp - Tiny (<10 MB VRAM) GPU parity self-test for ODCE8 codes 9/10 and RHT kernels.
 #include "q4_codec.hpp"
 #include "q4_moe.hpp"
+#include "q4_moe_cpu.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -678,6 +679,45 @@ static bool test_s8k_to_s6k_roundtrip() {
     return cos > 0.9995;
 }
 
+static bool test_cpu_vs_gpu_parity(int code, const char* name) {
+    const int n_sb = 8, K = n_sb * 256, rows = 8;
+    const int sbb = strata::q4lite::sb_bytes(code);
+    std::vector<uint8_t> W(static_cast<size_t>(rows) * n_sb * sbb);
+    std::vector<float> x(K), cpu_dec(K), gpu_dec(K), cpu_dot(rows), gpu_dot(rows);
+    for (int i = 0; i < K; ++i) x[i] = randf(1.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int s = 0; s < n_sb; ++s) {
+            uint8_t* p = W.data() + (static_cast<size_t>(r) * n_sb + s) * sbb;
+            const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.05f);
+            std::memcpy(p, &dh, 2);
+            for (int g = 0; g < 4; ++g) p[2 + g] = static_cast<uint8_t>(100 + 30 * g);
+            for (int b = 6; b < sbb; ++b) p[b] = static_cast<uint8_t>(xorshift32() & 0xFFu);
+        }
+    }
+    strata::q4lite::cpu::decode_row(code, W.data(), K, cpu_dec.data(), nullptr);
+    for (int r = 0; r < rows; ++r) {
+        cpu_dot[r] = strata::q4lite::cpu::dot_row(code, W.data() + static_cast<size_t>(r) * n_sb * sbb, K, x.data(), nullptr);
+    }
+    uint8_t* d_W = nullptr;
+    float *d_x = nullptr, *d_dec = nullptr, *d_dot = nullptr;
+    if (!check_cu(cudaMalloc(&d_W, W.size()), "malloc d_W K")) return false;
+    if (!check_cu(cudaMalloc(&d_x, x.size() * 4), "malloc d_x K")) return false;
+    if (!check_cu(cudaMalloc(&d_dec, gpu_dec.size() * 4), "malloc d_dec K")) return false;
+    if (!check_cu(cudaMalloc(&d_dot, gpu_dot.size() * 4), "malloc d_dot K")) return false;
+    cudaMemcpy(d_W, W.data(), W.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    strata::q4lite::gpu::debug::decode_sb(code, d_W, n_sb, d_dec, 0);
+    strata::q4lite::gpu::debug::dot_rows(code, d_W, rows, K, d_x, nullptr, d_dot, 0);
+    cudaMemcpy(gpu_dec.data(), d_dec, gpu_dec.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(gpu_dot.data(), d_dot, gpu_dot.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(d_W); cudaFree(d_x); cudaFree(d_dec); cudaFree(d_dot);
+    float max_dec = 0.0f, max_dot = 0.0f;
+    for (int i = 0; i < K; ++i) max_dec = std::max(max_dec, std::fabs(cpu_dec[i] - gpu_dec[i]));
+    for (int r = 0; r < rows; ++r) max_dot = std::max(max_dot, std::fabs(cpu_dot[r] - gpu_dot[r]));
+    std::printf("[Test K cpu_vs_gpu %s] max_dec_diff = %.6e  max_dot_diff = %.6e\n", name, max_dec, max_dot);
+    return max_dec == 0.0f && max_dot < 1e-4f;
+}
+
 }  // namespace
 
 int main() {
@@ -699,6 +739,8 @@ int main() {
     ok = ok && test_odce8_3b_hot_cache_p5_parity();
     ok = ok && test_odce8_fused_parity();
     ok = ok && test_s8k_to_s6k_roundtrip();
+    ok = ok && test_cpu_vs_gpu_parity(9, "ODCE8_3B");
+    ok = ok && test_cpu_vs_gpu_parity(10, "ODCE8_2B");
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }

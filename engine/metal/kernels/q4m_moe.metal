@@ -28,6 +28,20 @@ static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint
         const char2 c0 = as_type<char2>(p[0]), c1 = as_type<char2>(p[1]);
         return float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y));
     }
+    if (CODE == 9) {
+        float q8[8];
+        const int grp = j >> 3;
+        odce8_decode_3bytes_f(pl[3 * grp], pl[3 * grp + 1], pl[3 * grp + 2], q8);
+        const int off = j & 4;
+        return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
+    }
+    if (CODE == 10) {
+        float q8[8];
+        const int grp = j >> 3;
+        odce8_decode_2bytes_f(pl[2 * grp], pl[2 * grp + 1], q8);
+        const int off = j & 4;
+        return float4(q8[off], q8[off + 1], q8[off + 2], q8[off + 3]);
+    }
     if (CODE == 7) {
         const uint pr = *(device const ushort*)(pl + 2 * (j >> 3));
         const uint idx = pr & 255u, sg = (pr >> 8) >> (j & 4);
@@ -60,7 +74,7 @@ static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint
     return q - (CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : 31.5f);
 }
 
-inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7) ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
+inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7 || code == 10) ? 70 : (code == 3 || code == 9) ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
 
 inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device const float* x, uint lane) {
     float acc[1] = {0.0f};
@@ -72,6 +86,8 @@ inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device con
         case 5: sk_row_dot<5, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         case 6: sk_row_dot<6, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         case 7: sk_row_dot<7, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 9: sk_row_dot<9, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 10: sk_row_dot<10, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
         default: sk_row_dot<8, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
     }
     return acc[0];
@@ -171,6 +187,82 @@ kernel void q4m_unrot_f16(device half* Wh [[buffer(0)]], constant uint& n [[buff
     float v[4] = {float(h.x), float(h.y), float(h.z), float(h.w)};
     q4m_fwht128_simd(v, lane);
     *(device half4*)(Wh + at) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
+}
+
+// ODCE8 Kronecker RHT (2048-dim or 512-dim): y = RHT(x, signs) (inv=0) or RHT_inv(x, signs) (inv=1)
+kernel void q4m_odce8_rht(device const float* x [[buffer(0)]], device const char* signs [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant int& dim [[buffer(3)]], constant int& inv [[buffer(4)]],
+                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint nthr [[threads_per_threadgroup]]) {
+    threadgroup float sh[2048];
+    const ulong off = (ulong)row * dim;
+    const float inv_sqrt_d = rsqrt(float(dim));
+    for (uint i = tid; i < uint(dim); i += nthr) {
+        const float v = x[off + i];
+        sh[i] = inv ? v : (v * float(signs[i]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_d = uint(dim) >> 1;
+    for (uint step = 1; step < uint(dim); step <<= 1) {
+        const uint mask = step - 1;
+        for (uint k = tid; k < half_d; k += nthr) {
+            const uint i0 = ((k & ~mask) << 1) | (k & mask);
+            const uint i1 = i0 + step;
+            const float a = sh[i0], c = sh[i1];
+            sh[i0] = a + c;
+            sh[i1] = a - c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = tid; i < uint(dim); i += nthr) {
+        const float v = sh[i] * inv_sqrt_d;
+        y[off + i] = inv ? (v * float(signs[i])) : v;
+    }
+}
+
+// ODCE8 MoE activation: act[p] = RHT(silu(RHT_inv(gate)) * RHT_inv(up), signs_512)
+kernel void q4m_odce8_moe_act(device const float* gu [[buffer(0)]], device const char* signs [[buffer(1)]],
+                              device float* act [[buffer(2)]], constant int& n_ff [[buffer(3)]],
+                              uint p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint nthr [[threads_per_threadgroup]]) {
+    threadgroup float sh_g[512];
+    threadgroup float sh_u[512];
+    const ulong g_off = (ulong)p * 2 * n_ff;
+    const float inv_sqrt_I = rsqrt(float(n_ff));
+    for (uint i = tid; i < uint(n_ff); i += nthr) {
+        sh_g[i] = gu[g_off + i];
+        sh_u[i] = gu[g_off + n_ff + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_I = uint(n_ff) >> 1;
+    for (uint step = 1; step < uint(n_ff); step <<= 1) {
+        const uint mask = step - 1;
+        for (uint k = tid; k < half_I; k += nthr) {
+            const uint i0 = ((k & ~mask) << 1) | (k & mask);
+            const uint i1 = i0 + step;
+            const float ga = sh_g[i0], gc = sh_g[i1]; sh_g[i0] = ga + gc; sh_g[i1] = ga - gc;
+            const float ua = sh_u[i0], uc = sh_u[i1]; sh_u[i0] = ua + uc; sh_u[i1] = ua - uc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = tid; i < uint(n_ff); i += nthr) {
+        const float sg = float(signs[i]);
+        const float g = sh_g[i] * inv_sqrt_I * sg;
+        const float u = sh_u[i] * inv_sqrt_I * sg;
+        sh_g[i] = (g / (1.0f + exp(-g))) * u * sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 1; step < uint(n_ff); step <<= 1) {
+        const uint mask = step - 1;
+        for (uint k = tid; k < half_I; k += nthr) {
+            const uint i0 = ((k & ~mask) << 1) | (k & mask);
+            const uint i1 = i0 + step;
+            const float a = sh_g[i0], c = sh_g[i1]; sh_g[i0] = a + c; sh_g[i1] = a - c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const ulong a_off = (ulong)p * n_ff;
+    for (uint i = tid; i < uint(n_ff); i += nthr) act[a_off + i] = sh_g[i] * inv_sqrt_I;
 }
 
 // gu[p][r] = W_gu(row r) . xr[token]; grid (2 n_ff / 4, P), 128 threads (a simdgroup per row)
@@ -310,6 +402,8 @@ inline void sk_dot_g_code(int code, device const uchar* rowp, int nsb, device co
         case 5: sk_row_dot_g<5>(rowp, nsb, x, K, xi, lane, acc); break;
         case 6: sk_row_dot_g<6>(rowp, nsb, x, K, xi, lane, acc); break;
         case 7: sk_row_dot_g<7>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 9: sk_row_dot_g<9>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 10: sk_row_dot_g<10>(rowp, nsb, x, K, xi, lane, acc); break;
         default: sk_row_dot_g<8>(rowp, nsb, x, K, xi, lane, acc); break;
     }
 }
@@ -504,6 +598,8 @@ kernel void q4m_sg_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 5: q4m_sg_gu_body<5>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         case 6: q4m_sg_gu_body<6>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         case 7: q4m_sg_gu_body<7>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
+        case 9: q4m_sg_gu_body<9>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
+        case 10: q4m_sg_gu_body<10>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         default: q4m_sg_gu_body<8>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
     }
 }
@@ -568,6 +664,8 @@ kernel void q4m_sg_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
         case 5: q4m_sg_dn_run<5>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         case 6: q4m_sg_dn_run<6>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         case 7: q4m_sg_dn_run<7>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
+        case 9: q4m_sg_dn_run<9>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
+        case 10: q4m_sg_dn_run<10>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         default: q4m_sg_dn_run<8>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
     }
 }

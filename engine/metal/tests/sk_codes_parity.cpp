@@ -14,7 +14,31 @@
 #include "sk_e8p_tab.inc"
 
 namespace {
-int sbb(int c) { return c == 1 ? 58 : (c == 2 || c == 7) ? 70 : c == 3 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+int sbb(int c) { return c == 1 ? 58 : (c == 2 || c == 7 || c == 10) ? 70 : (c == 3 || c == 9) ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+
+static void odce8_d8_ref(const double x[8], double z[8]) {
+    double sum_z = 0.0, max_ad = -1.0, max_d = 0.0;
+    int max_i = 0;
+    for (int i = 0; i < 8; ++i) {
+        const double zi = std::rint(x[i]), d = x[i] - zi, ad = std::fabs(d);
+        z[i] = zi; sum_z += zi;
+        if (ad > max_ad) { max_ad = ad; max_i = i; max_d = d; }
+    }
+    if (((int) std::rint(sum_z)) & 1) z[max_i] += (max_d >= 0.0) ? 1.0 : -1.0;
+}
+static void odce8_e8_ref(const double x[8], double p[8]) {
+    double p1[8], p2[8], xm[8];
+    odce8_d8_ref(x, p1);
+    for (int i = 0; i < 8; ++i) xm[i] = x[i] - 0.5;
+    odce8_d8_ref(xm, p2);
+    double d1 = 0.0, d2 = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        p2[i] += 0.5;
+        d1 += (x[i] - p1[i]) * (x[i] - p1[i]);
+        d2 += (x[i] - p2[i]) * (x[i] - p2[i]);
+    }
+    for (int i = 0; i < 8; ++i) p[i] = (d1 <= d2) ? p1[i] : p2[i];
+}
 
 // weight i (0..255) of a superblock, as the python decoder gives it
 double weight(const uint8_t* blk, int code, int i) {
@@ -26,6 +50,23 @@ double weight(const uint8_t* blk, int code, int i) {
     const uint8_t* pl = blk + 6;
     double q = 0;
     if (code == 8) q = (int8_t) pl[i];
+    else if (code == 9 || code == 10) {
+        const int grp = i / 8, j = i % 8;
+        const uint32_t bits = (code == 9)
+            ? (uint32_t(pl[3 * grp]) | (uint32_t(pl[3 * grp + 1]) << 8) | (uint32_t(pl[3 * grp + 2]) << 16))
+            : (uint32_t(pl[2 * grp]) | (uint32_t(pl[2 * grp + 1]) << 8));
+        const int sh = (code == 9) ? 3 : 2;
+        const uint32_t m = (code == 9) ? 7u : 3u;
+        const double u0 = double(bits & m), u1 = double((bits >> sh) & m), u2 = double((bits >> (2 * sh)) & m), u3 = double((bits >> (3 * sh)) & m);
+        const double u4 = double((bits >> (4 * sh)) & m), u5 = double((bits >> (5 * sh)) & m), u6 = double((bits >> (6 * sh)) & m), u7 = double((bits >> (7 * sh)) & m);
+        const double h = 0.5 * u7;
+        double qv[8] = {(2.0 * u0 - u1) + h, (u1 - u2) + h, (u2 - u3) + h, (u3 - u4) + h, (u4 - u5) + h, (u5 - u6) + h, u6 + h, h};
+        double qs[8], c[8];
+        const double sc = (code == 9) ? 0.125 : 0.25, mul = (code == 9) ? 8.0 : 4.0;
+        for (int k = 0; k < 8; ++k) qs[k] = qv[k] * sc;
+        odce8_e8_ref(qs, c);
+        q = std::rint(2.0 * (qv[j] - mul * c[j]));
+    }
     else if (code == 7) {
         const int grp = i / 8, j = i % 8;
         const int idx = pl[2 * grp], sg = pl[2 * grp + 1];
@@ -59,7 +100,7 @@ int main() {
     const int lib = cx.compile({"sk_codes.metal"});
     std::printf("device %s\n", cx.device_name().c_str());
     int fails = 0, runs = 0;
-    for (int code = 1; code <= 8; ++code) {
+    for (int code = 1; code <= 10; ++code) {
         for (int K : {512, 2048}) {
             for (int rows : {37, 128}) {
                 for (int NT : {1, 4, 16}) {

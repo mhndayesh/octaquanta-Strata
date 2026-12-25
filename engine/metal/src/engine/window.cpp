@@ -499,10 +499,11 @@ private:
     // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
+    bool sx_odce8_rht_ = false;   // ODCE8 codes 9/10 with Kronecker RHT signs
     bool rot_ = false;   // qwen4exp.dense_rot: the dense weights are in the .strata's rotated domain (W H128 on K); every prepared activation they read is FWHT-128 rotated (q4m_act_rot)
     int lsx_ = -1;
     int lmm_ = -1;   // q4m_mm.metal (the prompt chunk's .strata expert GEMMs), compiled with sk_codes.metal and q4m_moe.metal
-    mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_, sxp_g_, sxg_;   // sxp_*: the prompt chunk's scratch
+    mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_, sxp_g_, sxg_, sx_rht2048_, sx_rht512_;   // sxp_*: the prompt chunk's scratch
     int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
@@ -860,6 +861,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err)) return false;
+        const auto r2k = f_.tensors.find("odce8.rht_signs.2048");
+        const auto r512 = f_.tensors.find("odce8.rht_signs.512");
+        if (r2k != f_.tensors.end() && r512 != f_.tensors.end() && r2k->second.bytes == 2048 && r512->second.bytes == 512) {
+            sx_rht2048_ = cx_->alloc(2048);
+            sx_rht512_ = cx_->alloc(512);
+            const uint8_t* fbase = static_cast<const uint8_t*>(f_.map);
+            std::memcpy(sx_rht2048_.ptr, fbase + r2k->second.offset, 2048);
+            std::memcpy(sx_rht512_.ptr, fbase + r512->second.offset, 512);
+            sx_odce8_rht_ = true;
+            std::fprintf(stderr, "strata metal: ODCE8 RHT signs loaded (2048 B + 512 B)\n");
+        }
         if (const auto dr = f_.meta_str.find("qwen4exp.dense_rot"); dr != f_.meta_str.end() && dr->second == "1") {
             if (loop_adapter_wanted()) { err = "metal window: this GGUF keeps the dense weights in the .strata's rotated domain (qwen4exp.dense_rot); the Loop adapter reads the raw activations: convert with Q4S_ROT=0 for the Loop"; return false; }
             rot_ = true;
@@ -1533,13 +1545,22 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const int P_ = ntok * TOPK;
         mtl::Dispatch fw;
         const int nn = N;
-        fw.p = P(lsx_, "q4m_fwht128", {}, "q4m_fwht128");
-        fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)};   // plane 0 of the prepared activation: the raw float x, row t at t * N
-        fw.grid[0] = (N / 128 + 3) / 4;
-        fw.grid[1] = ntok;
-        fw.tg[0] = 128;
-        if (!rot_) push(ds, fw);   // (rot_: plane 0 of XF_ is already FWHT128(x), the experts' input)
-        const mtl::Buffer& xrb = rot_ ? XF_.b : sxr_;
+        if (sx_odce8_rht_) {
+            const int inv0 = 0;
+            fw.p = P(lsx_, "q4m_odce8_rht", {}, "q4m_odce8_rht");
+            fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(sxr_), mtl::Arg::V(nn), mtl::Arg::V(inv0)};
+            fw.grid[0] = ntok;
+            fw.tg[0] = 256;
+            push(ds, fw);
+        } else {
+            fw.p = P(lsx_, "q4m_fwht128", {}, "q4m_fwht128");
+            fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)};   // plane 0 of the prepared activation: the raw float x, row t at t * N
+            fw.grid[0] = (N / 128 + 3) / 4;
+            fw.grid[1] = ntok;
+            fw.tg[0] = 128;
+            if (!rot_) push(ds, fw);   // (rot_: plane 0 of XF_ is already FWHT128(x), the experts' input)
+        }
+        const mtl::Buffer& xrb = (!sx_odce8_rht_ && rot_) ? XF_.b : sxr_;
         static const int sx_tiled_env = [] {
             const char* e = std::getenv("Q4M_DECODE_TILED");
             if (!e) return -1;
@@ -1570,10 +1591,18 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, gu);
         }
         mtl::Dispatch ac;
-        ac.p = P(lsx_, "q4m_moe_act", {}, "q4m_moe_act");
-        ac.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
-        ac.grid[0] = P_;
-        ac.tg[0] = 32 * (NFF / 128);
+        if (sx_odce8_rht_) {
+            const int nff = NFF;
+            ac.p = P(lsx_, "q4m_odce8_moe_act", {}, "q4m_odce8_moe_act");
+            ac.args = {mtl::Arg::B(sgu_), mtl::Arg::B(sx_rht512_), mtl::Arg::B(h_), mtl::Arg::V(nff)};
+            ac.grid[0] = P_;
+            ac.tg[0] = 128;
+        } else {
+            ac.p = P(lsx_, "q4m_moe_act", {}, "q4m_moe_act");
+            ac.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
+            ac.grid[0] = P_;
+            ac.tg[0] = 32 * (NFF / 128);
+        }
         push(ds, ac);
         if (sx_tiled) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
@@ -1592,6 +1621,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dn.grid[1] = P_;
         dn.tg[0] = 128;
         push(ds, dn);
+        }
+        if (sx_odce8_rht_) {
+            const int inv1 = 1;
+            mtl::Dispatch ir;
+            ir.p = P(lsx_, "q4m_odce8_rht", {}, "q4m_odce8_rht");
+            ir.args = {mtl::Arg::B(ye_), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(ye_), mtl::Arg::V(nn), mtl::Arg::V(inv1)};
+            ir.grid[0] = P_;
+            ir.tg[0] = 256;
+            push(ds, ir);
         }
         mtl::Dispatch cb;
         cb.p = P(lsx_, "q4m_combine", {}, "q4m_combine");

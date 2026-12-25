@@ -540,8 +540,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok, sxd; } sa{l * nexp_, TOPK, N, NFF, nT, 1};
             const uint32_t npair = (uint32_t) nT * TOPK;
             const int nn = N;
-            D(P_(lsx_, "q4m_fwht128"), {mtl::Arg::B(b.mixed), mtl::Arg::B(sxp_xr_), mtl::Arg::V(nn)}, (uint32_t) ((N / 128 + 3) / 4), (uint32_t) nT, 128);
-            if (b.sxmm) {
+            if (sx_odce8_rht_) {
+                const int inv0 = 0;
+                D(P_(lsx_, "q4m_odce8_rht"), {mtl::Arg::B(b.mixed), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(sxp_xr_), mtl::Arg::V(nn), mtl::Arg::V(inv0)}, (uint32_t) nT, 1, 256);
+            } else {
+                D(P_(lsx_, "q4m_fwht128"), {mtl::Arg::B(b.mixed), mtl::Arg::B(sxp_xr_), mtl::Arg::V(nn)}, (uint32_t) ((N / 128 + 3) / 4), (uint32_t) nT, 128);
+            }
+            if (b.sxmm && !sx_odce8_rht_) {
                 // the matrix-unit chunk: moe_mm.metal's plan (ragged tiles of one expert), the FWHT'd rows gathered as fp16, S_K gate/up (q4m_mm_gu),
                 // the S_xd division + FWHT-128 of the activation (q4m_mm_act), S_K down (q4m_mm_dn), then mm_combine's weighted sum into yr
                 const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
@@ -597,7 +602,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 }
                 const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
                 D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)}, (nT * N + 255) / 256, 1, 256);
-            } else if (b.sxsg) {
+            } else if (b.sxsg && !sx_odce8_rht_) {
                 // M1-M4 simdgroup_half8x8 grouped expert GEMMs (TM = 16, TN = 32, 4 simdgroups = 128 threads)
                 const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
                 PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, 16u, (uint32_t) nblk, (uint32_t) ((NFF + 31) / 32), (uint32_t) ((N + 31) / 32)};
@@ -645,10 +650,19 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             D(P_(lsx_, "q4m_g_scatter"), {mtl::Arg::B(b.ids), mtl::Arg::B(sxp_g_), mtl::Arg::V(sa)}, (npair + 255) / 256, 1, 256);
             D(P_(lsx_, "q4m_moe_gu_t"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxp_g_), mtl::Arg::B(sxp_xr_), mtl::Arg::B(sxp_gu_), mtl::Arg::V(sa)},
               (uint32_t) ((2 * NFF + 3) / 4), (uint32_t) nexp_, 128);
-            D(P_(lsx_, "q4m_moe_act"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.ids), mtl::Arg::B(sxp_gu_), mtl::Arg::B(sxp_act_), mtl::Arg::V(sa)},
-              npair, 1, (uint32_t) (32 * (NFF / 128)));
+            if (sx_odce8_rht_) {
+                const int nff = NFF;
+                D(P_(lsx_, "q4m_odce8_moe_act"), {mtl::Arg::B(sxp_gu_), mtl::Arg::B(sx_rht512_), mtl::Arg::B(sxp_act_), mtl::Arg::V(nff)}, npair, 1, 128);
+            } else {
+                D(P_(lsx_, "q4m_moe_act"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.ids), mtl::Arg::B(sxp_gu_), mtl::Arg::B(sxp_act_), mtl::Arg::V(sa)},
+                  npair, 1, (uint32_t) (32 * (NFF / 128)));
+            }
             D(P_(lsx_, "q4m_moe_dn_t"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxp_g_), mtl::Arg::B(sxp_act_), mtl::Arg::B(sxp_ye_), mtl::Arg::V(sa)},
               (uint32_t) ((N + 3) / 4), (uint32_t) nexp_, 128);
+            if (sx_odce8_rht_) {
+                const int inv1 = 1;
+                D(P_(lsx_, "q4m_odce8_rht"), {mtl::Arg::B(sxp_ye_), mtl::Arg::B(sx_rht2048_), mtl::Arg::B(sxp_ye_), mtl::Arg::V(nn), mtl::Arg::V(inv1)}, npair, 1, 256);
+            }
             D(P_(lsx_, "q4m_wsum"), {mtl::Arg::B(sxp_ye_), mtl::Arg::B(b.wts), mtl::Arg::B(b.yr), mtl::Arg::V(sa)}, (uint32_t) ((nT * N + 255) / 256), 1, 256);
             }
         } else {

@@ -55,6 +55,11 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs = nullptr);
 
+// ODCE8 Kronecker RHT (codes 9/10): y = RHT(x, signs) (inv=0) or RHT_inv(x, signs) (inv=1) for dim in {512, 2048}.
+void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s);
+// ODCE8 MoE activation: out[p] = RHT(silu(RHT_inv(gate)) * RHT_inv(up), signs_512) (float or Q8_1).
+void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s);
+
 // One token, top_k == 8, I == 512 (or 128 * k up to 1024), D % 256 == 0: the three stages in one persistent kernel.  gu: scratch [top_k][2I] floats, ye: [top_k][D], ctr: 32 zeroed ints (self-resetting).
 bool moe_experts_fused_ok(int top_k, int D, int I);
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,

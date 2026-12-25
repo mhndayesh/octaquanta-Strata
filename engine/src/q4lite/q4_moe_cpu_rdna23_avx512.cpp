@@ -218,6 +218,24 @@ inline void unpack_sb_to_floats(const uint8_t* pl, const Rdna23Tables& tab, cons
             dst[l] = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         }
         unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
+    } else if constexpr (C == 9) {
+        alignas(64) uint8_t tmp[256];
+        uint64_t* dst = reinterpret_cast<uint64_t*>(tmp);
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_3bytes_i8(pl[3 * l], pl[3 * l + 1], pl[3 * l + 2], w0, w1);
+            dst[l] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+        }
+        unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
+    } else if constexpr (C == 10) {
+        alignas(64) uint8_t tmp[256];
+        uint64_t* dst = reinterpret_cast<uint64_t*>(tmp);
+        for (int l = 0; l < 32; ++l) {
+            uint32_t w0 = 0, w1 = 0;
+            odce8_decode_2bytes_i8(pl[2 * l], pl[2 * l + 1], w0, w1);
+            dst[l] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+        }
+        unpack_sb_to_floats<8>(tmp, tab, nullptr, q_lo, q_hi);
     }
 }
 
@@ -286,6 +304,8 @@ void dot_rows_chunk(int code, const uint8_t* wbase, int r0, int r1, int nsb, con
     case 6: dot_rows_chunk_code<6>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     case 7: dot_rows_chunk_code<7>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     case 8: dot_rows_chunk_code<8>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
+    case 9: dot_rows_chunk_code<9>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
+    case 10: dot_rows_chunk_code<10>(wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base); break;
     default: break;
     }
 }

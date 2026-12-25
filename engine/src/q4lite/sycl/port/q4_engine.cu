@@ -50,18 +50,22 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
+    auto run_act = [&](void* out, bool out_q8) {
+        if (m.odce8_rht) gpu::odce8_moe_act(d_gu, m.d_rht_signs_512, out, out_q8, N, c.top_k, c.I_moe, s);
+        else gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, out, out_q8, s, m.d_slab_ptrs);
+    };
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;
-    if (!act_q8 && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    if (!m.odce8_rht && !act_q8 && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, static_cast<const float*>(d_act_in),
                                0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
     } else if (!act_q8 && grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, static_cast<const float*>(d_act_in), d_gu, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_mid, false, s, m.d_slab_ptrs);
+        run_act(d_act_mid, false);
         gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, static_cast<const float*>(d_act_mid), d_ye, s);
     } else {
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_in, act_q8, d_gu, s, m.d_slab_ptrs);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_mid, act_q8, s, m.d_slab_ptrs);
+        run_act(d_act_mid, act_q8);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_mid, act_q8, d_ye, s, m.d_slab_ptrs);
     }
 }
@@ -559,7 +563,13 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     gemv_dense(e.sh_up, I.q8_hd, true, N, I.sh_u, c.I_shared, s);
                     gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
                     sp_mark(N, s, "moe_shared_gu");
-                    moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.q8_hd, true, I.gu, I.q8_moe, I.ye, s);
+                    if (m_->odce8_rht) {
+                        gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.xr, N, D, 0, s);
+                        moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                        gpu::odce8_rht(I.ye, m_->d_rht_signs_2048, I.ye, N * c.top_k, D, 1, s);
+                    } else {
+                        moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.q8_hd, true, I.gu, I.q8_moe, I.ye, s);
+                    }
                     sp_mark(N, s, "moe_experts");
                     L::quant_q8(I.sh_a, I.q8_hd, N, c.I_shared, true, s);
                     gemv_dense(e.sh_down, I.q8_hd, true, N, I.sh_y, D, s);
@@ -576,7 +586,13 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
                     gemv_dense(e.sh_down, I.shr, false, N, I.sh_y, D, s);
                     sp_mark(N, s, "moe_shared");
-                    moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                    if (m_->odce8_rht) {
+                        gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.xr, N, D, 0, s);
+                        moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                        gpu::odce8_rht(I.ye, m_->d_rht_signs_2048, I.ye, N * c.top_k, D, 1, s);
+                    } else {
+                        moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                    }
                     sp_mark(N, s, "moe_experts");
                 }
                 gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);

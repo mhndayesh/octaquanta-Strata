@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -101,6 +102,8 @@ inline void dispatch_code(int code, F&& f) {
     case 6: f(std::integral_constant<int, 6>()); break;
     case 7: f(std::integral_constant<int, 7>()); break;
     case 8: f(std::integral_constant<int, 8>()); break;
+    case 9: f(std::integral_constant<int, 9>()); break;
+    case 10: f(std::integral_constant<int, 10>()); break;
     default: break;
     }
 }
@@ -152,6 +155,12 @@ inline void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t&
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+    } else if constexpr (C == 9) {
+        const uint8_t* p3 = blk + 6 + 3 * lane;
+        odce8_decode_3bytes_i8(p3[0], p3[1], p3[2], w0, w1);
+    } else if constexpr (C == 10) {
+        const uint8_t* p2 = blk + 6 + 2 * lane;
+        odce8_decode_2bytes_i8(p2[0], p2[1], w0, w1);
     } else {
         uint32_t w[2];
         sy::load_w8<C>(blk + 6, 8 * lane, w);
@@ -715,6 +724,102 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     (void)E;
     if (act_q8) launch_k_gemv<true, true>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), s);
     else launch_k_gemv<true, false>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev(), s);
+}
+
+void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s) {
+    if (N <= 0 || dim <= 0) return;
+    const int block = (dim >= 2048) ? 256 : 128;
+    const size_t smem = static_cast<size_t>(dim) * sizeof(float);
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(dim));
+    sy::launch(s, N, block, smem, [=](sy::Blk b, char* raw_sm) {
+        float* sh = reinterpret_cast<float*>(raw_sm);
+        const int row = b.bid(), tid = b.tid(), nt = b.bdim();
+        const float* xr = x + static_cast<size_t>(row) * dim;
+        float* yr = y + static_cast<size_t>(row) * dim;
+        for (int i = tid; i < dim; i += nt) {
+            const float v = xr[i];
+            sh[i] = inv ? v : (v * static_cast<float>(signs[i]));
+        }
+        b.sync();
+        for (int step = 1; step < dim; step <<= 1) {
+            const int half = dim >> 1;
+            for (int k = tid; k < half; k += nt) {
+                const int i0 = ((k & ~(step - 1)) << 1) | (k & (step - 1));
+                const int i1 = i0 + step;
+                const float a = sh[i0], c = sh[i1];
+                sh[i0] = a + c;
+                sh[i1] = a - c;
+            }
+            b.sync();
+        }
+        for (int i = tid; i < dim; i += nt) {
+            const float v = sh[i] * inv_sqrt_d;
+            yr[i] = inv ? (v * static_cast<float>(signs[i])) : v;
+        }
+    });
+}
+
+void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s) {
+    const int P = N * top_k;
+    if (P <= 0 || I <= 0) return;
+    const int block = 128;
+    const size_t smem = static_cast<size_t>(2 * I) * sizeof(float);
+    const float inv_sqrt_I = 1.0f / std::sqrt(static_cast<float>(I));
+    sy::launch(s, P, block, smem, [=](sy::Blk b, char* raw_sm) {
+        float* sh_g = reinterpret_cast<float*>(raw_sm);
+        float* sh_u = sh_g + I;
+        const int p = b.bid(), tid = b.tid(), nt = b.bdim();
+        const float* g0 = gu + static_cast<size_t>(p) * 2 * I;
+        const float* u0 = g0 + I;
+        for (int i = tid; i < I; i += nt) { sh_g[i] = g0[i]; sh_u[i] = u0[i]; }
+        b.sync();
+        for (int step = 1; step < I; step <<= 1) {
+            const int half = I >> 1;
+            for (int k = tid; k < half; k += nt) {
+                const int i0 = ((k & ~(step - 1)) << 1) | (k & (step - 1));
+                const int i1 = i0 + step;
+                const float ga = sh_g[i0], gc = sh_g[i1]; sh_g[i0] = ga + gc; sh_g[i1] = ga - gc;
+                const float ua = sh_u[i0], uc = sh_u[i1]; sh_u[i0] = ua + uc; sh_u[i1] = ua - uc;
+            }
+            b.sync();
+        }
+        for (int i = tid; i < I; i += nt) {
+            const float sg = static_cast<float>(signs[i]);
+            const float g = sh_g[i] * inv_sqrt_I * sg;
+            const float u = sh_u[i] * inv_sqrt_I * sg;
+            sh_g[i] = q4_sy_silu(g) * u * sg;
+        }
+        b.sync();
+        for (int step = 1; step < I; step <<= 1) {
+            const int half = I >> 1;
+            for (int k = tid; k < half; k += nt) {
+                const int i0 = ((k & ~(step - 1)) << 1) | (k & (step - 1));
+                const int i1 = i0 + step;
+                const float a = sh_g[i0], c = sh_g[i1]; sh_g[i0] = a + c; sh_g[i1] = a - c;
+            }
+            b.sync();
+        }
+        if (out_q8) {
+            Q8Blk* ob = static_cast<Q8Blk*>(out) + static_cast<size_t>(p) * (I / 64);
+            for (int blk = tid; blk < I / 64; blk += nt) {
+                float amax = 0.0f;
+                for (int j = 0; j < 64; ++j) amax = sycl::fmax(amax, sycl::fabs(sh_g[blk * 64 + j] * inv_sqrt_I));
+                const float d = amax / 127.0f;
+                const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                float qsum = 0.0f;
+                for (int j = 0; j < 64; ++j) {
+                    const int qv = sycl::clamp(static_cast<int>(sycl::rint(sh_g[blk * 64 + j] * inv_sqrt_I * inv)), -127, 127);
+                    ob[blk].qs[j] = static_cast<int8_t>(qv);
+                    qsum += static_cast<float>(qv);
+                }
+                ob[blk].d = d;
+                ob[blk].s = d * qsum;
+            }
+        } else {
+            float* dst = static_cast<float*>(out) + static_cast<size_t>(p) * I;
+            for (int i = tid; i < I; i += nt) dst[i] = sh_g[i] * inv_sqrt_I;
+        }
+    });
 }
 
 // Persistent cross-WG spin-wait is unsafe on Level Zero without cooperative launch guarantees; use non-blocking moe_gu + moe_act + moe_dn.
