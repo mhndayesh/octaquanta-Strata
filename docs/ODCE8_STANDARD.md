@@ -50,8 +50,19 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 
 ### AMD ROCm / HIP (Windows & Linux)
 ```bash
-# Windows (recommended wrapper initializes vcvars64 + ROCm SDK):
-native_strata\build_q4lite_hip.bat strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test
+# Windows (from a VS2022 vcvars64.bat shell with <ROCM_ROOT> set to your ROCm SDK directory):
+cmake -S engine/src/q4lite -B build-q4lite-hip-win -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="<ROCM_ROOT>/lib/llvm/bin/clang.exe" \
+  -DCMAKE_CXX_COMPILER="<ROCM_ROOT>/lib/llvm/bin/clang++.exe" \
+  -DCMAKE_HIP_COMPILER="<ROCM_ROOT>/lib/llvm/bin/clang++.exe" \
+  -DCMAKE_LINKER="<ROCM_ROOT>/lib/llvm/bin/lld-link.exe" \
+  -DCMAKE_PREFIX_PATH="<ROCM_ROOT>" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DGPU_TARGETS=gfx1201 -DAMDGPU_TARGETS=gfx1201 \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="<ROCM_ROOT>" \
+  -DCMAKE_HIP_FLAGS="--rocm-path=<ROCM_ROOT> --rocm-device-lib-path=<ROCM_ROOT>/lib/llvm/amdgcn/bitcode" \
+  -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1201 -DQ4LITE_VENDORED_ZSTD=ON
+cmake --build build-q4lite-hip-win --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j 12
 
 # Linux:
 cmake -S engine/src/q4lite -B build-q4lite-hip -G Ninja -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1201"
@@ -121,3 +132,13 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 - **HIP (`ROCm 7.2.4`):** `gfx1030;gfx1100;gfx1151;gfx1201` + `q4_specmoeoff_cpu_test`
 - **SYCL (`oneAPI 2026.1`):** `engine/src/q4lite/sycl/port` target `strata-q4-lite` (`intel_gpu_bmg_g31`)
 - **Metal (`macos-26` + `metal-cpp_26`):** `strata`, `sk_codes_parity`, and `xcrun -sdk macosx metal -c` compile checks for `sk_codes.metal`, `q4m_moe.metal`, and `q4m_mm.metal`
+
+---
+
+## Ecosystem Links
+
+- **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)
+- **`llama.cpp` Fork (GGUF + Prebuilt Releases):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
+- **Quantization & Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta)
+- **Models Collection (Hugging Face):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)
+- **Underlying Research & ODC Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
