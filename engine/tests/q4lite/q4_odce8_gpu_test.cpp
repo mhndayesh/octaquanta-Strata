@@ -1015,9 +1015,33 @@ static bool test_tiered_q4g64() {
         const double cos = (nr > 0 && ng > 0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
         if (cos < min_cos) min_cos = cos;
     }
-    std::printf("[Test L tiered_q4g64] min_cos = %.6f | bounds_ok = %d\n", min_cos, bounds_ok ? 1 : 0);
+    // Verify repack_s8p_to_q4g64 matches repack_s8_to_q4g64 bit-identically
+    int8_t* d_qp = nullptr;
+    float* d_ep = nullptr;
+    uint32_t* d_q4p = nullptr;
+    __half* d_scp = nullptr;
+    check_cu(cudaMalloc(&d_qp, static_cast<size_t>(rows) * K), "malloc qp");
+    check_cu(cudaMalloc(&d_ep, static_cast<size_t>(rows) * ngr * sizeof(float)), "malloc ep");
+    check_cu(cudaMalloc(&d_q4p, static_cast<size_t>(rows) * (K / 8) * sizeof(uint32_t)), "malloc q4p");
+    check_cu(cudaMalloc(&d_scp, static_cast<size_t>(rows) * ngr * sizeof(__half)), "malloc scp");
+    strata::ling32::gpu::repack_s8(d_s8, rows, K, d_qp, d_ep, 0);
+    strata::q4lite::gpu::repack_s8p_to_q4g64(d_qp, d_ep, rows, K, d_q4p, d_scp, 0);
+    if (!check_cu(cudaDeviceSynchronize(), "sync repack_s8p_to_q4g64")) return false;
+    std::vector<uint32_t> h_q4a(static_cast<size_t>(rows) * (K / 8)), h_q4b(static_cast<size_t>(rows) * (K / 8));
+    std::vector<uint16_t> h_sca(static_cast<size_t>(rows) * ngr), h_scb(static_cast<size_t>(rows) * ngr);
+    check_cu(cudaMemcpy(h_q4a.data(), d_q4, h_q4a.size() * 4, cudaMemcpyDeviceToHost), "D2H q4a");
+    check_cu(cudaMemcpy(h_q4b.data(), d_q4p, h_q4b.size() * 4, cudaMemcpyDeviceToHost), "D2H q4b");
+    check_cu(cudaMemcpy(h_sca.data(), d_sc, h_sca.size() * 2, cudaMemcpyDeviceToHost), "D2H sca");
+    check_cu(cudaMemcpy(h_scb.data(), d_scp, h_scb.size() * 2, cudaMemcpyDeviceToHost), "D2H scb");
+    size_t q4_diff = 0, sc_diff = 0;
+    for (size_t i = 0; i < h_q4a.size(); ++i) if (h_q4a[i] != h_q4b[i]) ++q4_diff;
+    for (size_t i = 0; i < h_sca.size(); ++i) if (h_sca[i] != h_scb[i]) ++sc_diff;
+    cudaFree(d_qp); cudaFree(d_ep); cudaFree(d_q4p); cudaFree(d_scp);
+
+    std::printf("[Test L tiered_q4g64] min_cos = %.6f | bounds_ok = %d | s8p_q4_diff = %zu | s8p_sc_diff = %zu\n",
+                min_cos, bounds_ok ? 1 : 0, q4_diff, sc_diff);
     cudaFree(d_s8); cudaFree(d_q4); cudaFree(d_sc); cudaFree(d_x); cudaFree(d_out);
-    return bounds_ok && min_cos > 0.995;
+    return bounds_ok && min_cos > 0.995 && q4_diff == 0 && sc_diff == 0;
 }
 
 }  // namespace

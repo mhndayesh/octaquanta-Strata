@@ -688,6 +688,52 @@ void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_ou
     k_s8_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(src_s8k, rows, nsb, q4_out, reinterpret_cast<__half*>(sc_fp16_out));
 }
 
+__global__ void __launch_bounds__(128) k_s8p_to_q4g64(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int nsb,
+                                                       uint32_t* __restrict__ q4_out, __half* __restrict__ sc_out) {
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4u + static_cast<size_t>(threadIdx.x >> 5);
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
+    if (sb_idx >= total_sb) return;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(sb_idx / static_cast<size_t>(nsb));
+    const int sb = static_cast<int>(sb_idx % static_cast<size_t>(nsb));
+    const int g = lane >> 3;
+    const int idx0 = g * 64 + (lane & 7) * 8;
+    const float eff_s8 = ep[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 4u + static_cast<size_t>(sb * 4 + g)];
+    const uint2 w = *reinterpret_cast<const uint2*>(qp + static_cast<size_t>(row) * (static_cast<size_t>(nsb) * 256u) + static_cast<size_t>(sb) * 256u + idx0);
+    int v[8];
+    int am = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = static_cast<int>(static_cast<int8_t>((w.x >> (8 * j)) & 0xFFu));
+        v[4 + j] = static_cast<int>(static_cast<int8_t>((w.y >> (8 * j)) & 0xFFu));
+        const int a0 = v[j] < 0 ? -v[j] : v[j];
+        const int a1 = v[4 + j] < 0 ? -v[4 + j] : v[4 + j];
+        am = max(am, max(a0, a1));
+    }
+#pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+    const float inv = am > 0 ? 7.0f / static_cast<float>(am) : 0.0f;
+    uint32_t pack = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int qa = max(-7, min(7, __float2int_rn(static_cast<float>(v[j]) * inv)));
+        const int qb = max(-7, min(7, __float2int_rn(static_cast<float>(v[4 + j]) * inv)));
+        pack |= (static_cast<uint32_t>(qa + 8) | (static_cast<uint32_t>(qb + 8) << 4)) << (8 * j);
+    }
+    q4_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 32u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(lane)] = pack;
+    if ((lane & 7) == 0) {
+        sc_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 4u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(g)] =
+            __float2half(eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f)));
+    }
+}
+
+void repack_s8p_to_q4g64(const int8_t* qp, const float* ep, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s) {
+    if (!qp || !ep || !q4_out || !sc_fp16_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
+    const int nsb = K >> 8;
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
+    k_s8p_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(qp, ep, rows, nsb, q4_out, reinterpret_cast<__half*>(sc_fp16_out));
+}
+
 void gemv_q4g64(const uint32_t* q4, const void* sc_fp16, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (!q4 || !sc_fp16 || !x || !out || rows <= 0 || K <= 0 || N <= 0 || (K & 255) != 0) return;
     const __half* sc = reinterpret_cast<const __half*>(sc_fp16);
