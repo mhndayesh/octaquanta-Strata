@@ -111,25 +111,23 @@ cmake --build build-q4lite-sycl --target strata-q4-lite -j
 ### 3. Run
 
 ```bash
-# 1-GPU (OQ2_3_Compact + MTP(2) Q4-MALL)
-STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1 \
+# 1-GPU (OQ2_3_Compact + MTP(2) Q4-MALL — S-004/S-005/ACT_Q8/hot5 auto-enabled on ODCE8!)
 ./strata-q4-lite \
   --model ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-OQ2_3_Compact.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
-  --spec 2 --pack-s8 --one-stream --ple-io mmap --serve
+  --spec 2 --pack-s8 --ple-io mmap --serve
 
 # 2-GPU Pipeline (OQ3_HQ + MTP(2) Q4-MALL)
-STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1 \
 ./strata-q4-lite \
   --model ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-OQ3_HQ.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
   --spec 2 --device 0 --gpu2 1 --split-layer 24 --embed-host off \
-  --pack-s8 --one-stream --ple-io mmap --serve
+  --pack-s8 --ple-io mmap --serve
 ```
 
-*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. For Tier 2 (`v4`) `.strata` models, add `STRATA_ODCE8_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (enables Q8 activations on `N <= 16` routed MoE decode + tiered `lm_head`).
+*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. `S-004` (`STRATA_Q4_TIERED_HEAD=32768`), `S-005` (`STRATA_Q4_MTP_HEAD_Q4=1` / `STRATA_Q4_MTP_BITS=4`), `STRATA_ODCE8_ACT_Q8=1` (`N <= 16` routed MoE decode), and HIP single-stream decode now auto-enable on ODCE8 models (override any with `=0`). For a copy-paste AI agent setup prompt, see **[`AGENT_SETUP.md`](AGENT_SETUP.md)**.
 
 ---
 

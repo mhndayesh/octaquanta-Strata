@@ -722,6 +722,15 @@ int main(int argc, char** argv) {
         if (!model.build_odce8_hot_cache(plan.order, odce8_hot_cache_margin(reserve, freeb, false), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        if (model.odce8_rht) {
+            std::printf("[OctaQuanta ODCE8] Auto-optimizations active: tiered_head=%s, hot5, act_q8=%s, mtp_q4=%s (override any with =0). Guide: AGENT_SETUP.md\n",
+                        model.head_tiered ? "on" : "off",
+                        (!std::getenv("STRATA_ODCE8_ACT_Q8") || std::getenv("STRATA_ODCE8_ACT_Q8")[0] != '0') ? "on" : "off",
+                        (!std::getenv("STRATA_Q4_MTP_HEAD_Q4") || std::getenv("STRATA_Q4_MTP_HEAD_Q4")[0] != '0') ? "on" : "off");
+            if (model.experts_host > 0) {
+                std::printf("[OctaQuanta Tip] %d experts spilled to host RAM. For full-VRAM speed, use --gpu2 <dev>, STRATA_Q4_TRUNK_COMPACT=gdn_s4, or a 13.7-13.9 GB Tier 2 v4 variant.\n", model.experts_host);
+            }
+        }
     }
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
@@ -812,6 +821,13 @@ int main(int argc, char** argv) {
         GpuModel& mtp_model = use_gpu2 ? model2 : model;
         EngineOptions mtp_eo = eo;
         mtp_eo.device = mtp_dev;
+        if (model.odce8_rht && !std::getenv("STRATA_Q4_MTP_BITS")) {
+#ifdef _WIN32
+            _putenv_s("STRATA_Q4_MTP_BITS", "4");
+#else
+            setenv("STRATA_Q4_MTP_BITS", "4", 0);
+#endif
+        }
         if (!mtp.load(mf, mtp_dev, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
     if (use_gpu2 && !model2.embed.p && !model2.h_embed) {
             if (model.h_embed) {

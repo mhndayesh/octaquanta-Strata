@@ -467,8 +467,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             }
             if (const char* th = std::getenv("STRATA_Q4_TIERED_HEAD")) {
                 const int v = std::atoi(th);
-                if (v == 1) L.tiered_head_k = 32768;
-                else if (v > 1) L.tiered_head_k = v;
+                if (v <= 0) L.tiered_head_k = 0;
+                else if (v == 1) L.tiered_head_k = 32768;
+                else L.tiered_head_k = v;
+            } else if (f.man().odce8_rht) {
+                L.tiered_head_k = 32768;
             }
         }
 #if defined(STRATA_USE_HIP)

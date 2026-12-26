@@ -1294,7 +1294,7 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
-    const bool allow_env = [] { const char* e = std::getenv("STRATA_Q4_MTP_HEAD_Q4"); return e && e[0] == '1'; }();
+    const bool allow_env = [&] { const char* e = std::getenv("STRATA_Q4_MTP_HEAD_Q4"); return e ? (e[0] == '1') : (tgt && tgt->odce8_rht); }();
     const bool want = allow_env || (halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true));
     if (!want || !tgt || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
     const bool has_src = tgt->head_tiered || (tgt->head.qp && tgt->head.ep) || tgt->head.p;

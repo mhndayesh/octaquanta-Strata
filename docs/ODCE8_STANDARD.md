@@ -108,10 +108,10 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | `STRATA_ODCE8_HOT_CACHE_MB` | `auto` | Hot-cache VRAM budget (`0` = disable) |
 | `STRATA_ODCE8_HOT_STATS` | `0` | Set `1` to print per-GPU atomic hit/miss rate on exit |
 | `STRATA_Q4_PACK_S8` / `--pack-s8` | `0` | Enable packed S8 trunk GEMVs (**recommended `1`** — `+25–30%` throughput) |
-| `STRATA_Q4_ONE_STREAM` / `--one-stream` | `0` | Single-stream decode (**recommended `1`** on RDNA4) |
-| `STRATA_Q4_MTP_BITS=4` + `STRATA_Q4_MTP_HEAD_Q4=1` | off | `Q4-MALL` MTP draft head (`28.7 MiB`, fits L3/Infinity Cache) |
-| `STRATA_Q4_TIERED_HEAD` | `0` | Set `32768` for `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `-43.3%` VRAM/BW, `0.00` PPL loss) |
-| `STRATA_ODCE8_ACT_Q8` | `0` | Set `1` to enable Q8 activation quantization for ODCE8 routed MoE decode (`N <= 16`) |
+| `STRATA_Q4_ONE_STREAM` / `--one-stream` | **auto on HIP+ODCE8** (`0`=2-stream) | Single-stream decode (`1` to force on any vendor, `0` to force dual-stream) |
+| `STRATA_Q4_MTP_BITS=4` + `STRATA_Q4_MTP_HEAD_Q4=1` | **auto on ODCE8** (`0`=off) | `Q4-MALL` MTP draft head (`28.7 MiB`, fits L3/Infinity Cache) |
+| `STRATA_Q4_TIERED_HEAD` | **`32768`** *(auto on ODCE8; `0`=off)* | `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `-43.3%` VRAM/BW, `0.00` PPL loss) |
+| `STRATA_ODCE8_ACT_Q8` | **`1`** *(auto on ODCE8; `0`=off)* | Enables Q8 activation quantization for ODCE8 routed MoE decode (`N <= 16`) |
 | `STRATA_Q4_TRUNK_COMPACT` | off | Opt-in 1-GPU full-3-bit compaction: `gdn_s4` (**16/16 verified**), `s4`, `s6` |
 | `--gpu2 <dev> --split-layer 24` | `-1` (auto **`24`** on 40L) | CPU-staged zero-P2P 2-GPU whole-layer pipeline |
 | `--embed-host off` | auto | Keep `embed_tokens` in VRAM on 2-GPU setups (`+5.3%` decode) |

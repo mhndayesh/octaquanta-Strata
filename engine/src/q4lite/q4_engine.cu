@@ -1428,7 +1428,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #else
         constexpr bool hip_in_graph = false;
 #endif
-        const bool two = !opt.profile && I.s2 && !hip_in_graph && !std::getenv("STRATA_Q4_ONE_STREAM") && !halo_one_stream;
+        const char* os_env = std::getenv("STRATA_Q4_ONE_STREAM");
+#if defined(STRATA_USE_HIP)
+        const bool one_stream_req = os_env ? (os_env[0] != '0') : m_->odce8_rht;
+#else
+        const bool one_stream_req = os_env && os_env[0] != '0';
+#endif
+        const bool two = !opt.profile && I.s2 && !hip_in_graph && !one_stream_req && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
@@ -1732,7 +1738,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 if (m_->odce8_rht) {
-                    static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return e && e[0] == '1'; }();
+                    static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return !e || e[0] != '0'; }();
                     if (odce8_act_q8 && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
