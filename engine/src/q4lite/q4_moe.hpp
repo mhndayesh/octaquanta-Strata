@@ -117,6 +117,7 @@ void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
 
 // STRATA_RDNA23: RDNA2 (gfx103x) LDS-tiled TN=32 grouped experts (FP32 & Q8 sdot4) & compacted per-code TC routing
 bool is_rdna2_device(int device = -1);
+bool rdna2_dense_pf_on(int device = -1);
 void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
 void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
                       cudaStream_t s, int host_ntiles = -1);

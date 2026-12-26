@@ -447,7 +447,15 @@ int main(int argc, char** argv) {
         }
     }
 #else
-    if (halo == 2 && !o.chunk_set && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) o.max_tokens = 4096;
+    if (halo == 2 && !o.chunk_set && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) {
+        o.max_tokens = 4096;
+    } else if (!o.chunk_set && !halo) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0) {
+            const double tot_gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+            o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
+        }
+    }
 #endif
     constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
     if (o.max_tokens > kMaxChunk) {
@@ -723,14 +731,39 @@ int main(int argc, char** argv) {
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
         if (model.odce8_rht) {
-            std::printf("[OctaQuanta ODCE8] Auto-optimizations: tiered_head=%s, hot_cache=%s (bits=%d), act_q8=%s, mtp_q4_default=%s (override any with =0). Guide: AGENT_SETUP.md\n",
+            cudaDeviceProp dp{};
+            const bool has_dp = (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess);
+            const char* arch_s = "unknown";
+            const char* path_s = "CUDA";
+            char arch_buf[48]{};
+#if defined(STRATA_USE_HIP)
+            arch_s = has_dp ? dp.gcnArchName : "gfx?";
+            if (std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF") && std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF")[0] == '1') {
+                path_s = "RDNA2 Q8 sdot4-tiled (forced)";
+            } else if (std::strncmp(arch_s, "gfx12", 5) == 0) {
+                path_s = "RDNA4 WMMA";
+            } else if (std::strncmp(arch_s, "gfx11", 5) == 0) {
+                path_s = "RDNA3/3.5 WMMA";
+            } else if (std::strncmp(arch_s, "gfx103", 6) == 0) {
+                path_s = "RDNA2 Q8 sdot4-tiled";
+            } else {
+                path_s = "HIP fallback";
+            }
+#else
+            if (has_dp) std::snprintf(arch_buf, sizeof(arch_buf), "sm_%d%d", dp.major, dp.minor);
+            else std::snprintf(arch_buf, sizeof(arch_buf), "sm_?");
+            arch_s = arch_buf;
+#endif
+            const double tot_gib = has_dp ? static_cast<double>(dp.totalGlobalMem) / 1073741824.0 : 0.0;
+            std::printf("[OctaQuanta ODCE8] dev=%d '%s' (%s, %.1f GiB) | path=%s | chunk=%d | tiered_head=%s, hot_cache=%s (bits=%d), act_q8=%s, mtp_q4_default=%s (override any with =0). Guide: AGENT_SETUP.md\n",
+                        o.device, has_dp ? dp.name : "unknown", arch_s, tot_gib, path_s, o.max_tokens,
                         model.head_tiered ? "on" : "off",
                         model.d_odce8_hot_gu ? "on" : "off",
                         model.odce8_hot_bits,
                         (!std::getenv("STRATA_ODCE8_ACT_Q8") || std::getenv("STRATA_ODCE8_ACT_Q8")[0] != '0') ? "on" : "off",
                         (!o.mtp.empty() && (!std::getenv("STRATA_Q4_MTP_HEAD_Q4") || std::getenv("STRATA_Q4_MTP_HEAD_Q4")[0] != '0')) ? "on" : "off");
             if (model.experts_host > 0) {
-                std::printf("[OctaQuanta Tip] %d experts spilled to host RAM. For full-VRAM speed, use --gpu2 <dev>, STRATA_Q4_TRUNK_COMPACT=gdn_s4, or a 13.7-13.9 GB Tier 2 v4 variant.\n", model.experts_host);
+                std::printf("[OctaQuanta Tip] %d experts spilled to host RAM. For full-VRAM speed, use --gpu2 <dev>, STRATA_Q4_TRUNK_COMPACT=gdn_s4, or a 11.9-13.9 GB Tier 2 v5 variant.\n", model.experts_host);
             }
         }
     }
@@ -758,12 +791,12 @@ int main(int argc, char** argv) {
             const bool rdna_ple_mmap = gpu::rdna23_check_device(o.device).active && !std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
             if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap" || rdna_ple_mmap || halo_mmap_ple)) {
                 std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
-            } else if (bw::enabled(o.device) && o.ple_io != "ram") {
-                // On Blackwell containers with RLIMIT_MEMLOCK=0, keep OS page-cached mmap in RAM instead of O_DIRECT SSD reads (-2.7 ms/round!)
+            } else if ((!std::getenv("STRATA_Q4_PLE_NO_MMAP") || std::getenv("STRATA_Q4_PLE_NO_MMAP")[0] != '1') && o.ple_io != "ram") {
+                // Universal OS page-cached mmap fallback when mlock/VirtualLock is unavailable (avoids O_DIRECT SSD reads)
                 ple.close();
                 rio.lock = false;
                 if (ple.open(o.ple, perr, rio)) {
-                    std::printf("PLE table: mapped in RAM (mlock unavailable; %.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+                    std::printf("PLE table: mapped in RAM (lock unavailable; %.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
                 } else {
                     std::fprintf(stderr, "PLE table: mmap fallback failed (%s): reading rows from the drive\n", perr.c_str());
                     ple.close();

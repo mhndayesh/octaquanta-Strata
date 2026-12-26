@@ -2027,6 +2027,23 @@ bool is_rdna2_device(int device) {
 #endif
 }
 
+bool rdna2_dense_pf_on(int device) {
+#if defined(STRATA_USE_HIP)
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_ODCE8_RDNA2_DENSE_PF");
+        return !e || e[0] != '0';
+    }();
+    static const bool forced = [] {
+        const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF");
+        return e && e[0] == '1';
+    }();
+    return enabled && !rdna23_exact_enabled() && (is_rdna2_device(device) || forced);
+#else
+    (void)device;
+    return false;
+#endif
+}
+
 void rdna2_grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
                          cudaStream_t s, int host_ntiles) {
     if (host_ntiles == 0) return;
@@ -2702,7 +2719,8 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (split_mode == 0 && W && N >= 16 && rows >= 9 && (code == 4 || code == 5 || code == 6 || code == 8) && !rdna23_exact_enabled() && rdna23_rdna2_pf_on(dev)) {   // STRATA_RDNA23 (RX 6700 XT)
+    if (split_mode == 0 && W && N >= 16 && rows >= 9 && (code == 4 || code == 5 || code == 6 || code == 8) &&
+        ((!rdna23_exact_enabled() && rdna23_rdna2_pf_on(dev)) || rdna2_dense_pf_on(dev))) {   // RDNA2 (gfx103x) dense prefill
         const float* x = static_cast<const float*>(x_in);
         const dim3 grid(static_cast<unsigned>((rows + 15) / 16), static_cast<unsigned>((N + 31) / 32));
         switch (code) {
