@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` tensor layouts, runtime flags, and benchmarks may evolve.
 
-Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** 2-bit / 3-bit E8 Voronoi lattice quantization (`codes 9 & 10`), matrix-free Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, `Q4-MALL` MTP(2) speculative decoding, and Windows-safe 2-GPU whole-layer pipelining.
+Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`) — with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
 
 > **Compatibility Notice:** OctaQuanta `.strata v1.1` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF).
 
@@ -42,10 +42,10 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–K `PASS`, full 16-prompt benchmarks) |
-| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9 & 10` wired) |
-| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9 & 10` + SYCL `odce8_rht` / `odce8_moe_act`) |
-| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (exact E8 decoders + `q4m_odce8_rht` / `q4m_odce8_moe_act`) |
+| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–L `PASS`, `codes 9..13`, up to `173.0 t/s` / `3,723.8 t/s`) |
+| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9..13` wired) |
+| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act`) |
+| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*`) |
 | **x86-64 / ARM64 CPU Offload** | AVX2 / AVX-512 SpecMoEOff++ & portable C++20 | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00` on x86-64) |
 
 ---
@@ -62,6 +62,17 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 | **`OQ3_HQ`** (`v2_int8`) | **2** (`split=24`) | `hot5` + `MTP(2) Q4-MALL` | **1,760 t/s** | **105.3 / 109.0 t/s** *(116.4 peak, 16/16 bit-identical `3,133/3,133` tokens)* |
 | **`OQ3_HQ`** (`v2_int8`) | **2** (`split=24`) | `hot5` plain | **1,783 t/s** | **76.5 / 76.5 t/s** |
 | **`OQ3_HQ`** (`v2_int8`) | **1** | `STRATA_Q4_TRUNK_COMPACT=gdn_s4` (`10,240/0` VRAM) | **1,801 t/s** | **84.9 / 86.6 t/s** |
+
+### Tier 2 (`v4`) Benchmarks & WT2 PPL *(Local Checkpoints — Not Yet Uploaded to HF)*
+
+Measured on **1× RX 9070 XT (`gfx1201`)** with `STRATA_Q4_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (`S-004`/`S-005`). WT2 PPL is from the exact 60 × 512 test split (`n=15,360` scored tokens) vs official `Qwen4-35B-A3B-FP8` (`7.2061`) and Unsloth `UD-Q4_K_M` (`7.1628`):
+
+| Local Variant | Size | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL (`Δ` vs FP8) | Prefill (`pp512`) | Decode (`tg128` / `avg16`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`qwen4_v4_e8p12`** (`code 11`, `MTP(2) 32k`) | **`11.86 GB`** | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 / 173.0 t/s** |
+| **`qwen4_v4_mix_e8p12_qtip30`** (`MTP(2) full`) | `13.71 GB` | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 / 170.7 t/s** |
+| **`qwen4_v4_qtip25`** (`code 12`, `MTP(2) full`, S-005) | `13.88 GB` | **16/16** (`0`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,411.7 t/s** | **145.0 / 158.6 t/s** |
+| **`qwen4_v4_qtip30`** (`code 13`, `plain s6`, `715` spill) | `15.89 GB` | `15/16` (`0`) | **7.11%** | **`7.2318`** (`+0.03`) | `271.3 t/s` | `60.0 / 61.5 t/s` |
 
 ---
 
@@ -118,7 +129,7 @@ STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1 \
   --pack-s8 --one-stream --ple-io mmap --serve
 ```
 
-*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit.
+*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. For Tier 2 (`v4`) `.strata` models, add `STRATA_Q4_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768`.
 
 ---
 
