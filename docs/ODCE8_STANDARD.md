@@ -111,7 +111,7 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | `STRATA_Q4_ONE_STREAM` / `--one-stream` | `0` | Single-stream decode (**recommended `1`** on RDNA4) |
 | `STRATA_Q4_MTP_BITS=4` + `STRATA_Q4_MTP_HEAD_Q4=1` | off | `Q4-MALL` MTP draft head (`28.7 MiB`, fits L3/Infinity Cache) |
 | `STRATA_Q4_TIERED_HEAD` | `0` | Set `32768` for `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `-43.3%` VRAM/BW, `0.00` PPL loss) |
-| `STRATA_Q4_ACT_Q8` | `0` | Set `1` to enable `Q8` activation quantization for Tier 2 decode/prefill kernels |
+| `STRATA_ODCE8_ACT_Q8` | `0` | Set `1` to enable Q8 activation quantization for ODCE8 routed MoE decode (`N <= 16`) |
 | `STRATA_Q4_TRUNK_COMPACT` | off | Opt-in 1-GPU full-3-bit compaction: `gdn_s4` (**16/16 verified**), `s4`, `s6` |
 | `--gpu2 <dev> --split-layer 24` | `-1` (auto **`24`** on 40L) | CPU-staged zero-P2P 2-GPU whole-layer pipeline |
 | `--embed-host off` | auto | Keep `embed_tokens` in VRAM on 2-GPU setups (`+5.3%` decode) |
@@ -132,11 +132,11 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 | Model & Setup | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL *(vs FP8 `7.2061` / Q4 `7.1628`)* | **Prefill** *(`pp512`)* | **Decode** *(`tg128`)* | **Avg 16-Prompt** | Hot-Cache Hit Rate |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `MTP(2) 32k`) | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 t/s** | **173.0 t/s** | `0` *(all in VRAM)* |
-| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | `14.28%` | `7.7112` (`+0.51`) | **3,619.7 t/s** | **105.5 t/s** | **109.2 t/s** | `0` *(all in VRAM)* |
-| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `MTP(2) full`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
-| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
-| **`v4_qtip25`** (`13.88 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `MTP(2) full`, S-005) | **16/16** (`0`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,411.7 t/s** | **145.0 t/s** | **158.6 t/s** | `0` *(all in VRAM)* |
+| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) 32k`) | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 t/s** | **173.0 t/s** | `0` *(all in VRAM)* |
+| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | `14.28%` | `7.7112` (`+0.51`) | **3,619.7 t/s** | **105.5 t/s** | **109.2 t/s** | `0` *(all in VRAM)* |
+| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) full`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
+| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
+| **`v4_qtip25`** (`13.88 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) full`, S-005) | **16/16** (`0`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,411.7 t/s** | **145.0 t/s** | **158.6 t/s** | `0` *(all in VRAM)* |
 | **`v4_qtip30`** (`15.89 GB`, 1 GPU, `9,525/715` spill, `plain s6`) | `15/16` (`0`) | **7.11%** | **`7.2318`** (`+0.03`) | `271.3 t/s` | `60.0 t/s` | `61.5 t/s` | `715` host spill |
 | **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `8.0946` (`+0.89`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** | `359` exp (`14.30%`) |
 | **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `7.5018` (`+0.30`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** | `2,143+1,812` exp |

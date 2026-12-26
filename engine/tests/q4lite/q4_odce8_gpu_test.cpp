@@ -978,11 +978,11 @@ static bool test_tiered_q4g64() {
 
     uint8_t* d_s8 = nullptr;
     uint32_t* d_q4 = nullptr;
-    __half* d_sc = nullptr;
+    float* d_sc = nullptr;
     float *d_x = nullptr, *d_out = nullptr;
     check_cu(cudaMalloc(&d_s8, h_s8.size()), "malloc s8");
     check_cu(cudaMalloc(&d_q4, static_cast<size_t>(rows) * (K / 8) * sizeof(uint32_t)), "malloc q4");
-    check_cu(cudaMalloc(&d_sc, static_cast<size_t>(rows) * ngr * sizeof(__half)), "malloc sc");
+    check_cu(cudaMalloc(&d_sc, static_cast<size_t>(rows) * ngr * sizeof(float)), "malloc sc");
     check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc tx");
     check_cu(cudaMalloc(&d_out, static_cast<size_t>(N_max) * out_stride * sizeof(float)), "malloc tout");
     check_cu(cudaMemcpy(d_s8, h_s8.data(), h_s8.size(), cudaMemcpyHostToDevice), "H2D s8");
@@ -992,14 +992,16 @@ static bool test_tiered_q4g64() {
     if (!check_cu(cudaDeviceSynchronize(), "sync repack_s8_to_q4g64")) return false;
 
     double min_cos = 1.0;
+    double max_rel_err = 0.0;
     bool bounds_ok = true;
+    bool finite_ok = true;
     for (int N : {1, 3}) {
         check_cu(cudaMemset(d_out, 0, static_cast<size_t>(N_max) * out_stride * sizeof(float)), "zero tout");
         strata::q4lite::gpu::gemv_q4g64(d_q4, d_sc, rows, K, d_x, N, d_out + off, out_stride, 0);
         if (!check_cu(cudaDeviceSynchronize(), "sync gemv_q4g64")) return false;
         std::vector<float> h_out(static_cast<size_t>(N) * out_stride, 0.0f);
         check_cu(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H tout");
-        double dot = 0.0, nr = 0.0, ng = 0.0;
+        double dot = 0.0, nr = 0.0, ng = 0.0, err_sq = 0.0;
         for (int t = 0; t < N; ++t) {
             for (int r = 0; r < off; ++r) if (h_out[t * out_stride + r] != 0.0f) bounds_ok = false;
             for (int r = off + rows; r < out_stride; ++r) if (h_out[t * out_stride + r] != 0.0f) bounds_ok = false;
@@ -1007,41 +1009,50 @@ static bool test_tiered_q4g64() {
                 double ref = 0.0;
                 for (int k = 0; k < K; ++k) ref += static_cast<double>(h_w[static_cast<size_t>(r) * K + k]) * h_x[static_cast<size_t>(t) * K + k];
                 const double got = h_out[t * out_stride + off + r];
-                dot += ref * got;
-                nr += ref * ref;
-                ng += got * got;
+                if (!std::isfinite(got)) {
+                    finite_ok = false;
+                } else {
+                    const double diff = got - ref;
+                    err_sq += diff * diff;
+                    dot += ref * got;
+                    nr += ref * ref;
+                    ng += got * got;
+                }
             }
         }
         const double cos = (nr > 0 && ng > 0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
+        const double rel_err = (nr > 0) ? std::sqrt(err_sq / nr) : 0.0;
+        if (!std::isfinite(cos) || !std::isfinite(rel_err)) finite_ok = false;
         if (cos < min_cos) min_cos = cos;
+        if (rel_err > max_rel_err) max_rel_err = rel_err;
     }
     // Verify repack_s8p_to_q4g64 matches repack_s8_to_q4g64 bit-identically
     int8_t* d_qp = nullptr;
     float* d_ep = nullptr;
     uint32_t* d_q4p = nullptr;
-    __half* d_scp = nullptr;
+    float* d_scp = nullptr;
     check_cu(cudaMalloc(&d_qp, static_cast<size_t>(rows) * K), "malloc qp");
     check_cu(cudaMalloc(&d_ep, static_cast<size_t>(rows) * ngr * sizeof(float)), "malloc ep");
     check_cu(cudaMalloc(&d_q4p, static_cast<size_t>(rows) * (K / 8) * sizeof(uint32_t)), "malloc q4p");
-    check_cu(cudaMalloc(&d_scp, static_cast<size_t>(rows) * ngr * sizeof(__half)), "malloc scp");
+    check_cu(cudaMalloc(&d_scp, static_cast<size_t>(rows) * ngr * sizeof(float)), "malloc scp");
     strata::ling32::gpu::repack_s8(d_s8, rows, K, d_qp, d_ep, 0);
     strata::q4lite::gpu::repack_s8p_to_q4g64(d_qp, d_ep, rows, K, d_q4p, d_scp, 0);
     if (!check_cu(cudaDeviceSynchronize(), "sync repack_s8p_to_q4g64")) return false;
     std::vector<uint32_t> h_q4a(static_cast<size_t>(rows) * (K / 8)), h_q4b(static_cast<size_t>(rows) * (K / 8));
-    std::vector<uint16_t> h_sca(static_cast<size_t>(rows) * ngr), h_scb(static_cast<size_t>(rows) * ngr);
+    std::vector<uint32_t> h_sca(static_cast<size_t>(rows) * ngr), h_scb(static_cast<size_t>(rows) * ngr);
     check_cu(cudaMemcpy(h_q4a.data(), d_q4, h_q4a.size() * 4, cudaMemcpyDeviceToHost), "D2H q4a");
     check_cu(cudaMemcpy(h_q4b.data(), d_q4p, h_q4b.size() * 4, cudaMemcpyDeviceToHost), "D2H q4b");
-    check_cu(cudaMemcpy(h_sca.data(), d_sc, h_sca.size() * 2, cudaMemcpyDeviceToHost), "D2H sca");
-    check_cu(cudaMemcpy(h_scb.data(), d_scp, h_scb.size() * 2, cudaMemcpyDeviceToHost), "D2H scb");
+    check_cu(cudaMemcpy(h_sca.data(), d_sc, h_sca.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H sca");
+    check_cu(cudaMemcpy(h_scb.data(), d_scp, h_scb.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H scb");
     size_t q4_diff = 0, sc_diff = 0;
     for (size_t i = 0; i < h_q4a.size(); ++i) if (h_q4a[i] != h_q4b[i]) ++q4_diff;
     for (size_t i = 0; i < h_sca.size(); ++i) if (h_sca[i] != h_scb[i]) ++sc_diff;
     cudaFree(d_qp); cudaFree(d_ep); cudaFree(d_q4p); cudaFree(d_scp);
 
-    std::printf("[Test L tiered_q4g64] min_cos = %.6f | bounds_ok = %d | s8p_q4_diff = %zu | s8p_sc_diff = %zu\n",
-                min_cos, bounds_ok ? 1 : 0, q4_diff, sc_diff);
+    std::printf("[Test L tiered_q4g64] min_cos = %.6f | max_rel_err = %.6f | finite = %d | bounds_ok = %d | s8p_q4_diff = %zu | s8p_sc_diff = %zu\n",
+                min_cos, max_rel_err, finite_ok ? 1 : 0, bounds_ok ? 1 : 0, q4_diff, sc_diff);
     cudaFree(d_s8); cudaFree(d_q4); cudaFree(d_sc); cudaFree(d_x); cudaFree(d_out);
-    return bounds_ok && min_cos > 0.995 && q4_diff == 0 && sc_diff == 0;
+    return finite_ok && bounds_ok && min_cos > 0.995 && max_rel_err < 0.25 && q4_diff == 0 && sc_diff == 0;
 }
 
 }  // namespace

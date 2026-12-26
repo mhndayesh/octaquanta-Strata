@@ -231,6 +231,10 @@ struct LoaderImpl {
         if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8 || (D % 256) != 0) {
             return mat(name, V, D, m.head);
         }
+        if (t->bytes != static_cast<uint64_t>(V) * (D / 256) * sk_bytes(8)) {
+            err = "tensor " + name + ": byte count";
+            return false;
+        }
         const int tail = (V >= 1024) ? 512 : 0;
         const int hot = std::max(0, std::min(tiered_head_k, V - tail));
         const int cold = V - hot - tail;
@@ -240,7 +244,7 @@ struct LoaderImpl {
         const size_t hot_qb = static_cast<size_t>(hot) * D;
         const size_t hot_eb = static_cast<size_t>(hot) * ngr * 4;
         const size_t cold_qb = static_cast<size_t>(cold) * static_cast<size_t>(D / 8) * 4;
-        const size_t cold_sb = static_cast<size_t>(cold) * ngr * 2;
+        const size_t cold_sb = static_cast<size_t>(cold) * ngr * sizeof(float);
         const size_t tail_qb = static_cast<size_t>(tail) * D;
         const size_t tail_eb = static_cast<size_t>(tail) * ngr * 4;
 
@@ -260,7 +264,7 @@ struct LoaderImpl {
         m.head_hot.qp = (dry || hot == 0) ? nullptr : reinterpret_cast<const int8_t*>(dev(hq_at));
         m.head_hot.ep = (dry || hot == 0) ? nullptr : reinterpret_cast<const float*>(dev(he_at));
         m.head_cold_q4 = dry ? nullptr : reinterpret_cast<const uint32_t*>(dev(cq_at));
-        m.head_cold_sc = dry ? nullptr : reinterpret_cast<const void*>(dev(cs_at));
+        m.head_cold_sc = dry ? nullptr : reinterpret_cast<const float*>(dev(cs_at));
         m.head_tail.code = 8; m.head_tail.rows = tail; m.head_tail.cols = D; m.head_tail.p = nullptr;
         m.head_tail.qp = (dry || tail == 0) ? nullptr : reinterpret_cast<const int8_t*>(dev(tq_at));
         m.head_tail.ep = (dry || tail == 0) ? nullptr : reinterpret_cast<const float*>(dev(te_at));
@@ -287,7 +291,7 @@ struct LoaderImpl {
             if (hot > 0 && !pack_s8_slice(0, hot, hq_at, he_at)) return false;
             {
                 uint32_t* q4d = reinterpret_cast<uint32_t*>(m.arena_ + cq_at);
-                uint16_t* scd = reinterpret_cast<uint16_t*>(m.arena_ + cs_at);
+                float* scd = reinterpret_cast<float*>(m.arena_ + cs_at);
                 for (int i = 0; i < cold; i += max_r) {
                     const int nr = std::min(max_r, cold - i);
                     const size_t nb = static_cast<size_t>(nr) * row_b;

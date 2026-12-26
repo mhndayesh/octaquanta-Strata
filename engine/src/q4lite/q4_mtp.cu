@@ -717,7 +717,7 @@ struct Q4Mtp::Impl {
     int q8_max = 0;
     MtpMat head_q4;                 // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_rows-1]
     uint32_t* head_q4_buf = nullptr;
-    void* head_q4_sc = nullptr;       // __half [head_q4.rows, K/64]
+    float* head_q4_sc = nullptr;      // float [head_q4.rows, K/64]
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     cudaGraphExec_t ground[17] = {nullptr}, ground_t[17] = {nullptr};   // Blackwell 1-graph Zero-Doorbell MTP round (refresh + draft_steps 1..K-1 + pack_report)
     int gstate_ref_t[17] = {0}, gstate_round[17] = {0}, gstate_round_t[17] = {0};
@@ -1313,7 +1313,7 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     const size_t nq = static_cast<size_t>(eff) * static_cast<size_t>(K >> 3);
     const size_t ns = static_cast<size_t>(eff) * static_cast<size_t>(K >> 6);
     if (cudaMalloc(reinterpret_cast<void**>(&head_q4_buf), nq * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&head_q4_sc, ns * sizeof(uint16_t)) != cudaSuccess) {
+        cudaMalloc(reinterpret_cast<void**>(&head_q4_sc), ns * sizeof(float)) != cudaSuccess) {
         if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
         if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
         (void)cudaGetLastError();
@@ -1330,16 +1330,16 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
                             tgt->head_cold_q4,
                             static_cast<size_t>(n_cold) * static_cast<size_t>(K >> 3) * sizeof(uint32_t),
                             cudaMemcpyDeviceToDevice, s);
-            cudaMemcpyAsync(reinterpret_cast<uint16_t*>(head_q4_sc) + static_cast<size_t>(n_hot) * static_cast<size_t>(K >> 6),
+            cudaMemcpyAsync(head_q4_sc + static_cast<size_t>(n_hot) * static_cast<size_t>(K >> 6),
                             tgt->head_cold_sc,
-                            static_cast<size_t>(n_cold) * static_cast<size_t>(K >> 6) * sizeof(uint16_t),
+                            static_cast<size_t>(n_cold) * static_cast<size_t>(K >> 6) * sizeof(float),
                             cudaMemcpyDeviceToDevice, s);
         }
         const int n_tail = eff - n_hot - n_cold;
         if (n_tail > 0) {
             gpu::repack_s8p_to_q4g64(tgt->head_tail.qp, tgt->head_tail.ep, n_tail, K,
                                      head_q4_buf + static_cast<size_t>(n_hot + n_cold) * static_cast<size_t>(K >> 3),
-                                     reinterpret_cast<uint16_t*>(head_q4_sc) + static_cast<size_t>(n_hot + n_cold) * static_cast<size_t>(K >> 6),
+                                     head_q4_sc + static_cast<size_t>(n_hot + n_cold) * static_cast<size_t>(K >> 6),
                                      s);
         }
     } else if (tgt->head.qp && tgt->head.ep) {
@@ -1352,7 +1352,7 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     head_q4.rows = eff;
     head_q4.cols = K;
     head_q4.bits = 4;
-    std::fprintf(stderr, "q4lite mtp: Q4_G64 draft head active (%d / %d rows, %.1f MiB)\n", eff, c.V, (nq * 4.0 + ns * 2.0) / 1048576.0);
+    std::fprintf(stderr, "q4lite mtp: Q4_G64 draft head active (%d / %d rows, %.1f MiB)\n", eff, c.V, (nq * 4.0 + ns * 4.0) / 1048576.0);
 }
 
 void Q4Mtp::set_head_rows(int n) {

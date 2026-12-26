@@ -196,7 +196,7 @@ public:
     int head_hot_rows = 0, head_cold_rows = 0, head_tail_rows = 0;
     DevMat head_hot, head_tail;      // packed S8_K slices [0..K-1] and [V-tail..V-1]
     const uint32_t* head_cold_q4 = nullptr;
-    const void* head_cold_sc = nullptr;   // __half [head_cold_rows, D/64]
+    const float* head_cold_sc = nullptr;  // float [head_cold_rows, D/64]
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes
     HcWeights mixer;                 // final hyper_connection_mixer (no inject)
     const uint8_t* d_sec4 = nullptr;

@@ -65,7 +65,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ### Tier 2 (`v4`) Benchmarks & WT2 PPL *(Local Checkpoints — Not Yet Uploaded to HF)*
 
-Measured on **1× RX 9070 XT (`gfx1201`)** with `STRATA_Q4_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (`S-004`/`S-005`). WT2 PPL is from the exact 60 × 512 test split (`n=15,360` scored tokens) vs official `Qwen4-35B-A3B-FP8` (`7.2061`) and Unsloth `UD-Q4_K_M` (`7.1628`):
+Measured on **1× RX 9070 XT (`gfx1201`)** with `STRATA_ODCE8_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (`S-004`/`S-005`, Q8 activations for `N <= 16` routed MoE decode). WT2 PPL is from the exact 60 × 512 test split (`n=15,360` scored tokens) vs official `Qwen4-35B-A3B-FP8` (`7.2061`) and Unsloth `UD-Q4_K_M` (`7.1628`):
 
 | Local Variant | Size | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL (`Δ` vs FP8) | Prefill (`pp512`) | Decode (`tg128` / `avg16`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -129,7 +129,7 @@ STRATA_Q4_MTP_BITS=4 STRATA_Q4_MTP_HEAD_Q4=1 \
   --pack-s8 --one-stream --ple-io mmap --serve
 ```
 
-*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. For Tier 2 (`v4`) `.strata` models, add `STRATA_Q4_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768`.
+*Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. For Tier 2 (`v4`) `.strata` models, add `STRATA_ODCE8_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (enables Q8 activations on `N <= 16` routed MoE decode + tiered `lm_head`).
 
 ---
 

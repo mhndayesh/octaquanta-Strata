@@ -79,7 +79,9 @@ __global__ void __launch_bounds__(128) k_s8_dp4a_rb4(const int8_t* __restrict__ 
                 for (int r = 0; r < RB; ++r) {
                     int isum = s8_dp4a(static_cast<int>(w[r].x), static_cast<int>(xq0), 0);
                     isum = s8_dp4a(static_cast<int>(w[r].y), static_cast<int>(xq1), isum);
-                    acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                    if (isum != 0 && dx != 0.0f) {
+                        acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                    }
                 }
             }
         }
@@ -539,7 +541,7 @@ namespace {
 
 // Convert wire S8_K rows (262 B / 256 weights) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: __half [rows][K/64]).
 // Safe for unaligned 262-byte S8_K stride: reads D via 2 bytes and weights via byte loads.
-__global__ void __launch_bounds__(128) k_s8_to_q4g64(const uint8_t* __restrict__ src_s8k, int rows, int nsb, uint32_t* __restrict__ q4_out, __half* __restrict__ sc_out) {
+__global__ void __launch_bounds__(128) k_s8_to_q4g64(const uint8_t* __restrict__ src_s8k, int rows, int nsb, uint32_t* __restrict__ q4_out, float* __restrict__ sc_out) {
     const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4u + static_cast<size_t>(threadIdx.x >> 5);
     const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
     if (sb_idx >= total_sb) return;
@@ -572,14 +574,15 @@ __global__ void __launch_bounds__(128) k_s8_to_q4g64(const uint8_t* __restrict__
     }
     q4_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 32u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(lane)] = pack;
     if ((lane & 7) == 0) {
+        const float sc_val = eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f));
         sc_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 4u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(g)] =
-            __float2half(eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f)));
+            isfinite(sc_val) ? sc_val : 0.0f;
     }
 }
 
 // Aligned Q4_G64 GEMV with in-register 64-group Q8 activation quantization + __dp4a (RB = 4 rows/warp).
 template <int WPR, int NT>
-__global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restrict__ q4, const __half* __restrict__ sc, int rows, int K,
+__global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restrict__ q4, const float* __restrict__ sc, int rows, int K,
                                                         const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RB = 4, RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -600,7 +603,7 @@ __global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restri
 #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 const int rr = min(row0 + r, rows - 1);
-                eff[r] = __half2float(sc[static_cast<size_t>(rr) * static_cast<size_t>(K >> 6) + static_cast<size_t>(sb * 4 + g)]);
+                eff[r] = sc[static_cast<size_t>(rr) * static_cast<size_t>(K >> 6) + static_cast<size_t>(sb * 4 + g)];
                 pk[r] = q4[static_cast<size_t>(rr) * static_cast<size_t>(K >> 3) + static_cast<size_t>(sb * 32 + lane)];
             }
 #pragma unroll
@@ -629,7 +632,9 @@ __global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restri
                     const uint32_t w1 = (((pk[r] >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
                     int isum = s8_dp4a(static_cast<int>(w0), static_cast<int>(xq0), 0);
                     isum = s8_dp4a(static_cast<int>(w1), static_cast<int>(xq1), isum);
-                    acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                    if (isum != 0 && dx != 0.0f) {
+                        acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                    }
                 }
             }
         }
@@ -672,7 +677,7 @@ __global__ void __launch_bounds__(128) k_q4g64_dp4a_rb4(const uint32_t* __restri
 }
 
 template <int NT>
-void launch_q4g64(const uint32_t* q4, const __half* sc, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+void launch_q4g64(const uint32_t* q4, const float* sc, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
     if (nsb >= 16) k_q4g64_dp4a_rb4<4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q4, sc, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_q4g64_dp4a_rb4<2, NT><<<(rows + 7) / 8, 128, 0, s>>>(q4, sc, rows, K, x, out, out_stride, nv);
@@ -681,15 +686,15 @@ void launch_q4g64(const uint32_t* q4, const __half* sc, int rows, int K, const f
 
 }  // namespace
 
-void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s) {
-    if (!src_s8k || !q4_out || !sc_fp16_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
+void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_out, float* sc_fp32_out, cudaStream_t s) {
+    if (!src_s8k || !q4_out || !sc_fp32_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
     const int nsb = K >> 8;
     const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
-    k_s8_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(src_s8k, rows, nsb, q4_out, reinterpret_cast<__half*>(sc_fp16_out));
+    k_s8_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(src_s8k, rows, nsb, q4_out, sc_fp32_out);
 }
 
 __global__ void __launch_bounds__(128) k_s8p_to_q4g64(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int nsb,
-                                                       uint32_t* __restrict__ q4_out, __half* __restrict__ sc_out) {
+                                                       uint32_t* __restrict__ q4_out, float* __restrict__ sc_out) {
     const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4u + static_cast<size_t>(threadIdx.x >> 5);
     const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
     if (sb_idx >= total_sb) return;
@@ -722,21 +727,22 @@ __global__ void __launch_bounds__(128) k_s8p_to_q4g64(const int8_t* __restrict__
     }
     q4_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 32u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(lane)] = pack;
     if ((lane & 7) == 0) {
+        const float sc_val = eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f));
         sc_out[static_cast<size_t>(row) * static_cast<size_t>(nsb) * 4u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(g)] =
-            __float2half(eff_s8 * (static_cast<float>(am) * (1.0f / 7.0f)));
+            isfinite(sc_val) ? sc_val : 0.0f;
     }
 }
 
-void repack_s8p_to_q4g64(const int8_t* qp, const float* ep, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s) {
-    if (!qp || !ep || !q4_out || !sc_fp16_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
+void repack_s8p_to_q4g64(const int8_t* qp, const float* ep, int rows, int K, uint32_t* q4_out, float* sc_fp32_out, cudaStream_t s) {
+    if (!qp || !ep || !q4_out || !sc_fp32_out || rows <= 0 || K <= 0 || (K & 255) != 0) return;
     const int nsb = K >> 8;
     const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(nsb);
-    k_s8p_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(qp, ep, rows, nsb, q4_out, reinterpret_cast<__half*>(sc_fp16_out));
+    k_s8p_to_q4g64<<<static_cast<unsigned>((total_sb + 3u) / 4u), 128, 0, s>>>(qp, ep, rows, nsb, q4_out, sc_fp32_out);
 }
 
-void gemv_q4g64(const uint32_t* q4, const void* sc_fp16, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (!q4 || !sc_fp16 || !x || !out || rows <= 0 || K <= 0 || N <= 0 || (K & 255) != 0) return;
-    const __half* sc = reinterpret_cast<const __half*>(sc_fp16);
+void gemv_q4g64(const uint32_t* q4, const float* sc_fp32, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (!q4 || !sc_fp32 || !x || !out || rows <= 0 || K <= 0 || N <= 0 || (K & 255) != 0) return;
+    const float* sc = sc_fp32;
     for (int t0 = 0; t0 < N; t0 += 16) {
         const int nb = (N - t0) < 16 ? (N - t0) : 16;
         const float* xb = x + static_cast<size_t>(t0) * K;

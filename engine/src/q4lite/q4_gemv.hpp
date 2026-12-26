@@ -16,13 +16,13 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
 // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 
-// Convert wire S8_K rows (262 B / 256 weights) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: __half [rows][K/64]); K % 256 == 0.
-void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s);
+// Convert wire S8_K rows (262 B / 256 weights) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: float [rows][K/64]); K % 256 == 0.
+void repack_s8_to_q4g64(const uint8_t* src_s8k, int rows, int K, uint32_t* q4_out, float* sc_fp32_out, cudaStream_t s);
 
-// Convert packed S8_K rows (qp: int8 [rows][K], ep: float [rows][K/64]) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: __half [rows][K/64]); K % 256 == 0.
-void repack_s8p_to_q4g64(const int8_t* qp, const float* ep, int rows, int K, uint32_t* q4_out, void* sc_fp16_out, cudaStream_t s);
+// Convert packed S8_K rows (qp: int8 [rows][K], ep: float [rows][K/64]) into aligned Q4_G64 (q4: uint32_t [rows][K/8], sc: float [rows][K/64]); K % 256 == 0.
+void repack_s8p_to_q4g64(const int8_t* qp, const float* ep, int rows, int K, uint32_t* q4_out, float* sc_fp32_out, cudaStream_t s);
 
 // out[t * out_stride + r] = sum_k W_q4g64[r][k] * x[t * K + k] using in-register Q8 + __dp4a (RB=4); N >= 1, K % 256 == 0.
-void gemv_q4g64(const uint32_t* q4, const void* sc_fp16, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_q4g64(const uint32_t* q4, const float* sc_fp32, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
