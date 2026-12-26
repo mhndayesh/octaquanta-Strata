@@ -1739,7 +1739,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 if (m_->odce8_rht) {
                     static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return !e || e[0] != '0'; }();
-                    if (odce8_act_q8 && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
+                    const bool use_tc_path = eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+                    if (odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
                     } else {
