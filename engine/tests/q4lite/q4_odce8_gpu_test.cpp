@@ -1208,8 +1208,7 @@ static bool test_ep_split_merge_parity() {
     std::vector<float> y_ref(static_cast<size_t>(N) * D), y_ep(static_cast<size_t>(N) * D);
     check_cu(cudaMemcpy(y_ref.data(), d_y_ref, y_ref.size() * 4, cudaMemcpyDeviceToHost), "ep D2H ref");
     check_cu(cudaMemcpy(y_ep.data(), d_y_ep, y_ep.size() * 4, cudaMemcpyDeviceToHost), "ep D2H ep");
-    float max_d = 0.0f;
-    for (size_t i = 0; i < y_ref.size(); ++i) max_d = std::fmax(max_d, std::fabs(y_ref[i] - y_ep[i]));
+    const float max_d = max_abs_diff(y_ref, y_ep);
     std::printf("[Test N ep_split_merge] max_abs_diff = %.6e\n", max_d);
 
     cudaFree(d_ye); cudaFree(d_rw); cudaFree(d_sh); cudaFree(d_sg); cudaFree(d_raw);

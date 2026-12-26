@@ -1860,7 +1860,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             // Phase 2 PR 2.3 (STRATA_Q4_SPECMOEOFF=1):
             //   - N == 1 with experts_host > 0: CUDA-Graph-compatible mapped-host doorbell (GPU VRAM || CPU DDR5 cold experts)
             //   - N = 2..16 with experts_host > 0 (eager verify / decode): deduplicated multi-hit dma_stream staging + MoRE + CPU single-hit pool
-            if (specmoeoff::specmoeoff_on() && m_->experts_host > 0 && !m_->stager && m_->d_vram_slab_ptrs &&
+            if (specmoeoff::specmoeoff_on() && !ep1_ && m_->experts_host > 0 && !m_->stager && m_->d_vram_slab_ptrs &&
                 !I.batch && !I.seg && !opt.capture && !I.loop) {
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 const bool capturing = (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
@@ -1903,18 +1903,24 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const int lb = il * c.n_exp;
                     const int P = N * c.top_k;
                     const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
-                    if (use_r2_q8_pf) gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
-                    else if (use_q8_dec) gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
-                    else gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
-
                     const bool ep_active = (ep1_ != nullptr && !I.batch && !I.seg && !m_->stager);
+                    const bool send_q8 = ep_active && (use_r2_q8_pf || use_q8_dec) && (static_cast<size_t>(N) <= ep1_->oq8_m);
+                    if (use_r2_q8_pf) {
+                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                        if (ep_active && !send_q8) gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+                    } else if (use_q8_dec) {
+                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                        if (ep_active && !send_q8) gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+                    } else {
+                        gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+                    }
+
                     if (ep_active) {
                         EpPeer& ep = *ep1_;
                         const size_t ridx_b = static_cast<size_t>(P) * sizeof(int);
                         const size_t rw_b = static_cast<size_t>(P) * sizeof(float);
                         const size_t xr_b = static_cast<size_t>(N) * D * sizeof(float);
                         const size_t q8x_b = static_cast<size_t>(N) * (D / 64) * sizeof(gpu::Q8Blk);
-                        const bool send_q8 = (use_r2_q8_pf || use_q8_dec) && (static_cast<size_t>(N) <= ep.oq8_m);
                         cudaEventRecord(ep.ev_in0, st);
                         cudaStreamWaitEvent(ep.s_xfer0, ep.ev_in0, 0);
                         if (ep.use_p2p) {
@@ -1932,10 +1938,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         }
                         // Overlap GPU 0 local experts [0, split_e) with input transfer
                         if (use_r2_q8_pf) {
-                            gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, eff_slabs, P, st);
-                            gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
+                            gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, sp, P, st);
+                            gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
                             gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
-                            gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
+                            gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
                         } else if (use_q8_dec) {
                             moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
                         } else {

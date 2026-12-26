@@ -622,6 +622,7 @@ int main(int argc, char** argv) {
     }
     const bool use_ep2 = (ep_dev1 >= 0);
     if (use_gpu2 && use_ep2) { std::fprintf(stderr, "cannot combine --gpu2 and --ep-gpu2\n"); return 2; }
+    if (use_ep2 && o.parallel > 1) { std::fprintf(stderr, "cannot combine --ep-gpu2 and --parallel > 1\n"); return 2; }
     if (use_ep2 && ep_dev1 == o.device) { std::fprintf(stderr, "--ep-gpu2 must differ from --device\n"); return 2; }
     int ep_split_e = f.cfg().n_exp;
     if (use_ep2) {
@@ -805,12 +806,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    GpuModel ep_model;
+    if (use_ep2) {
+        LoadOptions lo_ep;
+        lo_ep.device = ep_dev1;
+        lo_ep.load_experts = false;
+        lo_ep.experts_only = true;
+        lo_ep.layer_start = 0;
+        lo_ep.layer_end = f.cfg().n_layers;
+        lo_ep.exp_start = ep_split_e;
+        lo_ep.exp_end = f.cfg().n_exp;
+        if (!ep_model.load(f, lo_ep, err)) { std::fprintf(stderr, "load(ep1): %s\n", err.c_str()); return 1; }
+        const uint64_t freeb_ep = q4_free_device_bytes(ep_dev1);
+        const uint64_t res_ep = std::max<uint64_t>(o.vram_reserve_mb, 1536ull) * (1ull << 20);
+        ExpertPlan plan_ep;
+        plan_ep.vram_budget = freeb_ep > res_ep ? freeb_ep - res_ep : 0;
+        std::string how_ep = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan_ep.order, how_ep)) { std::fprintf(stderr, "expert order(ep1): %s\n", how_ep.c_str()); return 1; }
+        if (!ep_model.load_experts(f, plan_ep, err)) { std::fprintf(stderr, "load experts(ep1): %s\n", err.c_str()); return 1; }
+        if (!eng.attach_ep1(ep_model, ep_dev1, ep_split_e, err)) { std::fprintf(stderr, "attach_ep1: %s\n", err.c_str()); return 1; }
+        std::printf("[OctaQuanta ODCE8 EP] mode=%s | gpu%d=%d/%d | gpu%d=%d/%d | total=%d VRAM, %d host\n",
+                    eng.ep1_p2p() ? "P2P" : "WDDM-pinned",
+                    o.device, model.experts_vram, model.experts_vram + model.experts_host,
+                    ep_dev1, ep_model.experts_vram, ep_model.experts_vram + ep_model.experts_host,
+                    model.experts_vram + ep_model.experts_vram, model.experts_host + ep_model.experts_host);
+    }
+
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
     // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
     if (!o.ple.empty() && o.ple_io != "direct") {
         const uint64_t phys = strata::platform::total_physical_memory();
         const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
-        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t pinned = (el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes) + (use_ep2 ? ep_model.expert_host_bytes : 0);
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
         const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
@@ -854,31 +881,6 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
-    GpuModel ep_model;
-    if (use_ep2) {
-        LoadOptions lo_ep;
-        lo_ep.device = ep_dev1;
-        lo_ep.load_experts = false;
-        lo_ep.experts_only = true;
-        lo_ep.layer_start = 0;
-        lo_ep.layer_end = f.cfg().n_layers;
-        lo_ep.exp_start = ep_split_e;
-        lo_ep.exp_end = f.cfg().n_exp;
-        if (!ep_model.load(f, lo_ep, err)) { std::fprintf(stderr, "load(ep1): %s\n", err.c_str()); return 1; }
-        const uint64_t freeb_ep = q4_free_device_bytes(ep_dev1);
-        const uint64_t res_ep = std::max<uint64_t>(o.vram_reserve_mb, 1536ull) * (1ull << 20);
-        ExpertPlan plan_ep;
-        plan_ep.vram_budget = freeb_ep > res_ep ? freeb_ep - res_ep : 0;
-        std::string how_ep = "expert id order";
-        if (o.expert_order != "id" && !expert_hot_order(f, plan_ep.order, how_ep)) { std::fprintf(stderr, "expert order(ep1): %s\n", how_ep.c_str()); return 1; }
-        if (!ep_model.load_experts(f, plan_ep, err)) { std::fprintf(stderr, "load experts(ep1): %s\n", err.c_str()); return 1; }
-        if (!eng.attach_ep1(ep_model, ep_dev1, ep_split_e, err)) { std::fprintf(stderr, "attach_ep1: %s\n", err.c_str()); return 1; }
-        std::printf("[OctaQuanta ODCE8 EP] mode=%s | gpu%d=%d/%d | gpu%d=%d/%d | total=%d VRAM, %d host\n",
-                    eng.ep1_p2p() ? "P2P" : "WDDM-pinned",
-                    o.device, model.experts_vram, model.experts_vram + model.experts_host,
-                    ep_dev1, ep_model.experts_vram, ep_model.experts_vram + ep_model.experts_host,
-                    model.experts_vram + ep_model.experts_vram, model.experts_host + ep_model.experts_host);
-    }
     GpuModel model2;
     if (use_gpu2) {
         LoadOptions lo2 = lo;
