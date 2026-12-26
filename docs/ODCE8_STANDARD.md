@@ -134,11 +134,11 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ![Strata-odce8 Speed Benchmarks](../assets/benchmarks/bench_strata_speed.png)
 
-Fresh live re-benchmark (`qwen4_v4_live_rebench_strata.json`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`):
-- **`qwen4_v4_e8p12`** (`11.86 GB`, `10,240/0`): `16/16`, plain `pp512=2,662.0`, `tg128=108.25`, `avg16=106.99 t/s` | `MTP(2)` `tg128=212.45`, **`avg16=173.75 t/s`**.
-- **`qwen4_v4_mix_e8p12_qtip30`** (`13.71 GB`, `10,240/0`): `15/16`, plain `pp512=2,449.9`, `tg128=103.99`, `avg16=103.62 t/s` | `MTP(2)` `tg128=197.61`, **`avg16=167.45 t/s`**.
-- **`qwen4_v4_qtip25`** (`13.88 GB`, `10,240/0`): `16/16`, plain `pp512=2,368.2`, `tg128=100.50`, `avg16=99.64 t/s` | `MTP(2)` `tg128=186.15`, **`avg16=153.27 t/s`**.
-- **`qwen4_v4_qtip30`** (`15.89 GB`): `15/16`, plain **`10,240/0`** `pp512=2,325.1`, `tg128=96.71`, `avg16=82.88 t/s` | `MTP(2)` (`10,140/100`) `pp512=623.8`, `tg128=133.89`, `avg16=130.18 t/s`.
+Fresh live `v5` benchmark (`audits/t020_qwen4_v5_all4_bench.json`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`):
+- **`qwen4_v5_e8p12`** (`11.86 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=3,010.9`, `tg128=83.70`, `avg16=91.68 t/s` | `MTP(2)` `pp512=3,177.3`, `tg128=156.35`, **`avg16=160.61 t/s`** | WT2 PPL **`7.4887`** (`-0.2225` vs `v4`).
+- **`qwen4_v5_mix_e8p12_qtip30`** (`13.71 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=2,949.1`, `tg128=96.58`, `avg16=90.73 t/s` | `MTP(2)` `pp512=2,887.9`, `tg128=106.60`, **`avg16=148.94 t/s`** | WT2 PPL **`7.3310`** (`-0.1379` vs `v4`).
+- **`qwen4_v5_qtip25`** (`13.88 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=2,725.8`, `tg128=70.06`, `avg16=82.39 t/s` | `MTP(2)` `pp512=2,805.3`, `tg128=132.77`, **`avg16=144.97 t/s`** | WT2 PPL **`7.2992`** (`-0.0410` vs `v4`).
+- **`qwen4_v5_qtip30`** (`15.89 GB`, `--vram-reserve 1024`, `9,444/796`): **`16/16 (0 loops)`**, plain `pp512=260.8`, `tg128=54.79`, `avg16=55.28 t/s` | `MTP(2)` `pp512=263.3`, `tg128=56.95`, **`avg16=66.94 t/s`** | WT2 PPL **`7.2370`** (`+0.43%` vs FP8).
 - Legacy Tier 1 `v3c_mixed_2b3b` (`13.36 GB`, `10,240/0`): `16/16`, plain `pp512=1,493.5`, `tg128=91.45`, `avg16=89.38 t/s` | `MTP(2)` `tg128=162.76`, `avg16=131.16 t/s`.
 
 ---
