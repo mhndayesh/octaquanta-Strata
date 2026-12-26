@@ -1741,16 +1741,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (m_->odce8_rht) {
                     static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return !e || e[0] != '0'; }();
                     static const bool force_r2_pf = [] { const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF"); return e && e[0] == '1'; }();
-                    const bool use_tc_path = !force_r2_pf && eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
-                    const bool use_r2_q8_pf = (gpu::is_rdna2_device(opt.device) || force_r2_pf) && !use_tc_path && N >= 16 && I.moe.gw.perm && I.odce8_q8x && I.odce8_q8a;
+                    const bool use_tc_path = !(force_r2_pf && N >= 16) && eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+                    const bool use_r2_q8_pf = odce8_act_q8 && (gpu::is_rdna2_device(opt.device) || force_r2_pf) && !use_tc_path && N >= 16 && I.moe.gw.perm && I.odce8_q8x && I.odce8_q8a;
                     if (use_r2_q8_pf) {
                         const int lb = il * c.n_exp;
                         const int P = N * c.top_k;
+                        const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
-                        gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, eff_slabs, P, st);
-                        gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
+                        gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, sp, P, st);
+                        gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
                         gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
-                        gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
+                        gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
                     } else if (odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);

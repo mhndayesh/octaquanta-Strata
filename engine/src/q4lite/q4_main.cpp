@@ -788,10 +788,12 @@ int main(int argc, char** argv) {
             rio.lock = (o.ple_io != "mmap") && !halo_mmap_ple;   // mmap / Strix Halo <48 GiB Windows RAM: unlocked mmap + PrefetchVirtualMemory (no 20 GiB VirtualLock thrash)
             ple.close();
             std::string perr;
-            const bool rdna_ple_mmap = gpu::rdna23_check_device(o.device).active && !std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
+            const bool rdna23_active = gpu::rdna23_check_device(o.device).active;
+            const bool rdna_no_mmap = rdna23_active && std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
+            const bool rdna_ple_mmap = rdna23_active && !std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
             if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap" || rdna_ple_mmap || halo_mmap_ple)) {
                 std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
-            } else if ((!std::getenv("STRATA_Q4_PLE_NO_MMAP") || std::getenv("STRATA_Q4_PLE_NO_MMAP")[0] != '1') && o.ple_io != "ram") {
+            } else if ((!std::getenv("STRATA_Q4_PLE_NO_MMAP") || std::getenv("STRATA_Q4_PLE_NO_MMAP")[0] != '1') && o.ple_io != "ram" && !rdna_no_mmap) {
                 // Universal OS page-cached mmap fallback when mlock/VirtualLock is unavailable (avoids O_DIRECT SSD reads)
                 ple.close();
                 rio.lock = false;
