@@ -82,35 +82,16 @@ Rdna23DeviceConfig rdna23_check_device(int dev) {
     if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
         const bool base_ok = !p.integrated && p.warpSize == 32;
         if (base_ok) {
-            const bool arch_1100 = std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 &&
-                                   (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
-            const bool arch_1031 = std::strncmp(p.gcnArchName, "gfx1031", 7) == 0 &&
-                                   (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+            const bool arch_rdna3 = (std::strncmp(p.gcnArchName, "gfx110", 6) == 0) ||
+                                    (std::strncmp(p.gcnArchName, "gfx115", 6) == 0);
+            const bool arch_rdna2 = (std::strncmp(p.gcnArchName, "gfx103", 6) == 0);
 
-            if (arch_1100 && (p.multiProcessorCount == 42 || p.multiProcessorCount == 84) &&
-                p.totalGlobalMem >= (18ull << 30) && p.totalGlobalMem <= (22ull << 30)) {
-                bool id_ok = std::strstr(p.name, "7900 XT") != nullptr && std::strstr(p.name, "7900 XTX") == nullptr;
-#ifdef __linux__
-                if (!id_ok && is_generic_amd_name(p.name)) {
-                    id_ok = read_pci_device_id(p.pciDomainID, p.pciBusID, p.pciDeviceID) == 0x744cu;
-                }
-#endif
-                if (id_ok) {
-                    cfg.active = true;
-                    cfg.is_rdna3 = true;
-                }
-            } else if (arch_1031 && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) &&
-                       p.totalGlobalMem >= (10ull << 30) && p.totalGlobalMem <= (14ull << 30)) {
-                bool id_ok = std::strstr(p.name, "6700 XT") != nullptr;
-#ifdef __linux__
-                if (!id_ok && is_generic_amd_name(p.name)) {
-                    id_ok = read_pci_device_id(p.pciDomainID, p.pciBusID, p.pciDeviceID) == 0x73dfu;
-                }
-#endif
-                if (id_ok) {
-                    cfg.active = true;
-                    cfg.is_rdna2 = true;
-                }
+            if (arch_rdna3) {
+                cfg.active = true;
+                cfg.is_rdna3 = true;
+            } else if (arch_rdna2) {
+                cfg.active = true;
+                cfg.is_rdna2 = true;
             }
         }
         if (!cfg.active && !g_refused_logged[idx]) {

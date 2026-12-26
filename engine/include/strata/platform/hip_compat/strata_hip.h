@@ -233,7 +233,7 @@ static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
 
 // __dp4a(a, b, c): signed 8-bit dot product plus accumulator; gfx906 has v_dot4_i32_i8.
 static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
-#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     const int8_t* va = reinterpret_cast<const int8_t*>(&a);

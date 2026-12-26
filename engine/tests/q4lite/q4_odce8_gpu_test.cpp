@@ -1058,6 +1058,111 @@ static bool test_tiered_q4g64() {
     return finite_ok && bounds_ok && min_cos > 0.995 && max_rel_err < 0.25 && q4_diff == 0 && sc_diff == 0;
 }
 
+static bool test_rdna2_q8_tiled_parity(int code, const char* name) {
+    const int D = 512, I = 256, E = 4, top_k = 2, N = 32, P = N * top_k;
+    const size_t sbb = static_cast<size_t>(sb_bytes(code));
+    const size_t sx_b = static_cast<size_t>(I) * 2u;
+    const size_t wgu_b = static_cast<size_t>(2 * I) * (D / 256) * sbb;
+    const size_t wdn_b = static_cast<size_t>(D) * (I / 256) * sbb;
+    const size_t slab_b = (sx_b + wgu_b + wdn_b + 16383u) & ~size_t(16383u);
+
+    std::vector<uint8_t> h_sec4(E * slab_b, 0x33);
+    std::vector<strata::q4lite::ExpertDesc> h_desc(E);
+    const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.02f);
+    for (int e = 0; e < E; ++e) {
+        const size_t off = static_cast<size_t>(e) * slab_b;
+        h_desc[e] = {off, code, code, static_cast<int>(sx_b + wgu_b), static_cast<int>(slab_b)};
+        uint8_t* p = h_sec4.data() + off + sx_b;
+        for (size_t b = 0; b < (wgu_b + wdn_b) / sbb; ++b) {
+            std::memcpy(p + b * sbb, &dh, 2);
+            p[b * sbb + 2] = 180;
+            p[b * sbb + 3] = 200;
+            p[b * sbb + 4] = 220;
+            p[b * sbb + 5] = 190;
+            for (size_t j = 6; j < sbb; ++j) p[b * sbb + j] = static_cast<uint8_t>((xorshift32() >> 8) & 0xFFu);
+        }
+    }
+    std::vector<float> h_x(static_cast<size_t>(N) * D);
+    for (auto& v : h_x) v = randf(1.0f);
+    std::vector<int> h_idx(P);
+    for (int t = 0; t < N; ++t) {
+        h_idx[t * top_k + 0] = t % E;
+        h_idx[t * top_k + 1] = (t + 1) % E;
+    }
+
+    uint8_t* d_sec4 = nullptr;
+    strata::q4lite::ExpertDesc* d_desc = nullptr;
+    float *d_x = nullptr, *d_gu_ref = nullptr, *d_gu_r2 = nullptr, *d_act_ref = nullptr, *d_ye_ref = nullptr, *d_ye_r2 = nullptr;
+    Q8Blk *d_xq8 = nullptr, *d_aq8 = nullptr;
+    int8_t* d_s512 = nullptr;
+    int* d_idx = nullptr;
+    std::vector<int8_t> h_s512(I, 1);
+    for (int i = 0; i < I; ++i) if (xorshift32() & 1u) h_s512[i] = -1;
+
+    check_cu(cudaMalloc(&d_sec4, h_sec4.size()), "r2 malloc sec4");
+    check_cu(cudaMalloc(&d_desc, E * sizeof(strata::q4lite::ExpertDesc)), "r2 malloc desc");
+    check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "r2 malloc x");
+    check_cu(cudaMalloc(&d_gu_ref, static_cast<size_t>(P) * 2 * I * sizeof(float)), "r2 malloc gu_ref");
+    check_cu(cudaMalloc(&d_gu_r2, static_cast<size_t>(P) * 2 * I * sizeof(float)), "r2 malloc gu_r2");
+    check_cu(cudaMalloc(&d_act_ref, static_cast<size_t>(P) * I * sizeof(float)), "r2 malloc act");
+    check_cu(cudaMalloc(&d_ye_ref, static_cast<size_t>(P) * D * sizeof(float)), "r2 malloc ye_ref");
+    check_cu(cudaMalloc(&d_ye_r2, static_cast<size_t>(P) * D * sizeof(float)), "r2 malloc ye_r2");
+    check_cu(cudaMalloc(&d_xq8, static_cast<size_t>(N) * (D / 64) * sizeof(Q8Blk)), "r2 malloc xq8");
+    check_cu(cudaMalloc(&d_aq8, static_cast<size_t>(P) * (I / 64) * sizeof(Q8Blk)), "r2 malloc aq8");
+    check_cu(cudaMalloc(&d_s512, I), "r2 malloc s512");
+    check_cu(cudaMalloc(&d_idx, P * sizeof(int)), "r2 malloc idx");
+    check_cu(cudaMemcpy(d_sec4, h_sec4.data(), h_sec4.size(), cudaMemcpyHostToDevice), "r2 H2D sec4");
+    check_cu(cudaMemcpy(d_desc, h_desc.data(), E * sizeof(strata::q4lite::ExpertDesc), cudaMemcpyHostToDevice), "r2 H2D desc");
+    check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "r2 H2D x");
+    check_cu(cudaMemcpy(d_s512, h_s512.data(), I, cudaMemcpyHostToDevice), "r2 H2D s512");
+    check_cu(cudaMemcpy(d_idx, h_idx.data(), P * sizeof(int), cudaMemcpyHostToDevice), "r2 H2D idx");
+
+    strata::q4lite::gpu::GroupWork gw;
+    const bool gw_ok = grouped_alloc(gw, P, E);
+    if (!gw_ok) return false;
+
+    strata::q4lite::gpu::quant_q8(d_x, d_xq8, N, D, false, 0);
+    strata::q4lite::gpu::moe_gu(d_sec4, d_desc, 0, d_idx, N, top_k, E, D, I, d_xq8, true, d_gu_ref, 0);
+    odce8_moe_act(d_gu_ref, d_s512, d_aq8, true, N, top_k, I, 0);
+    strata::q4lite::gpu::moe_dn(d_sec4, d_desc, 0, d_idx, N, top_k, E, D, I, d_aq8, true, d_ye_ref, 0);
+
+    rdna2_grouped_route(gw, d_idx, d_desc, 0, nullptr, P, 0);
+    rdna2_grouped_gu_q8(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_xq8, d_gu_r2, 0);
+    rdna2_grouped_dn_q8(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_aq8, d_ye_r2, 0);
+    if (!check_cu(cudaDeviceSynchronize(), "r2 sync")) return false;
+
+    auto cmp = [&](const float* da, const float* db, size_t n, double& out_cos, double& out_diff) {
+        std::vector<float> a(n), b(n);
+        cudaMemcpy(a.data(), da, n * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), db, n * sizeof(float), cudaMemcpyDeviceToHost);
+        double dot = 0.0, na = 0.0, nb = 0.0, mx = 0.0;
+        bool fin = true;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) fin = false;
+            dot += static_cast<double>(a[i]) * b[i];
+            na += static_cast<double>(a[i]) * a[i];
+            nb += static_cast<double>(b[i]) * b[i];
+            const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+            if (d > mx) mx = d;
+        }
+        out_cos = (na > 0 && nb > 0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        out_diff = mx;
+        return fin && out_cos > 0.999999 && mx < 1e-4;
+    };
+
+    double c_gu = 0.0, d_gu_m = 0.0, c_dn = 0.0, d_dn_m = 0.0;
+    const bool ok_gu = cmp(d_gu_ref, d_gu_r2, static_cast<size_t>(P) * 2 * I, c_gu, d_gu_m);
+    const bool ok_dn = cmp(d_ye_ref, d_ye_r2, static_cast<size_t>(P) * D, c_dn, d_dn_m);
+    std::printf("[Test M rdna2_q8_tiled %-8s] gu_cos=%.6f max_d=%.2e | dn_cos=%.6f max_d=%.2e\n",
+                name, c_gu, d_gu_m, c_dn, d_dn_m);
+
+    grouped_free(gw);
+    cudaFree(d_sec4); cudaFree(d_desc); cudaFree(d_x); cudaFree(d_gu_ref); cudaFree(d_gu_r2);
+    cudaFree(d_act_ref); cudaFree(d_ye_ref); cudaFree(d_ye_r2); cudaFree(d_xq8); cudaFree(d_aq8);
+    cudaFree(d_s512); cudaFree(d_idx);
+    return ok_gu && ok_dn;
+}
+
 }  // namespace
 
 int main() {
@@ -1085,6 +1190,9 @@ int main() {
     ok = ok && test_cpu_vs_gpu_parity(12, "QTIP-2.5");
     ok = ok && test_cpu_vs_gpu_parity(13, "QTIP-3.0");
     ok = ok && test_tiered_q4g64();
+    ok = ok && test_rdna2_q8_tiled_parity(11, "E8P12");
+    ok = ok && test_rdna2_q8_tiled_parity(12, "QTIP-2.5");
+    ok = ok && test_rdna2_q8_tiled_parity(13, "QTIP-3.0");
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     if (ok) ok = bench_tier2_moe_speed();
     return ok ? 0 : 1;

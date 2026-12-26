@@ -609,7 +609,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     }
     if (model.odce8_rht) {
         if (!dalloc(&I.x_rht, M * D, "x_rht", err)) return false;
-        const size_t oq8_m = std::min<size_t>(M, 16);
+        static const bool force_r2_pf = [] { const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF"); return e && e[0] == '1'; }();
+        const size_t oq8_m = (gpu::is_rdna2_device(opt.device) || force_r2_pf) ? static_cast<size_t>(M) : std::min<size_t>(M, 16);
         if (!dalloc(&I.odce8_q8x, oq8_m * (D / 64), "odce8 q8x", err) ||
             !dalloc(&I.odce8_q8a, oq8_m * c.top_k * (c.I_moe / 64), "odce8 q8a", err)) return false;
     }
@@ -1503,7 +1504,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
-        if (gpu::rdna23_check_device(opt.device).active) {
+        if (!m_->odce8_rht && gpu::rdna23_check_device(opt.device).active) {
             // owner/gpu-rdna23 (STRATA_RDNA23=1 on an RX 7900 XT / RX 6700 XT that passed its device guard): its layer path as it had it,
             // the Zen 5 CPU / VRAM hybrid, the staged prefill experts and moe_routed_rdna23. Every other device takes the path below.
             const int lb = il * c.n_exp;
@@ -1739,8 +1740,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 if (m_->odce8_rht) {
                     static const bool odce8_act_q8 = [] { const char* e = std::getenv("STRATA_ODCE8_ACT_Q8"); return !e || e[0] != '0'; }();
-                    const bool use_tc_path = eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
-                    if (odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
+                    static const bool force_r2_pf = [] { const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF"); return e && e[0] == '1'; }();
+                    const bool use_tc_path = !force_r2_pf && eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+                    const bool use_r2_q8_pf = (gpu::is_rdna2_device(opt.device) || force_r2_pf) && !use_tc_path && N >= 16 && I.moe.gw.perm && I.odce8_q8x && I.odce8_q8a;
+                    if (use_r2_q8_pf) {
+                        const int lb = il * c.n_exp;
+                        const int P = N * c.top_k;
+                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                        gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, eff_slabs, P, st);
+                        gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
+                        gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
+                        gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
+                    } else if (odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
                     } else {

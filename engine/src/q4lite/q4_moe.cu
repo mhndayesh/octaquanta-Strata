@@ -953,6 +953,104 @@ __global__ void __launch_bounds__(256) k_grouped_rdna2_t32(const uint8_t* __rest
     });
 }
 
+template <int C>
+__device__ __forceinline__ uint2 rdna2_i8_decode8(uint32_t w0, uint32_t w1) {
+    if constexpr (code_signed(C)) {
+        return make_uint2(w0, w1);
+    } else {
+        constexpr uint32_t M = C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u;
+        constexpr uint32_t Kc = (0x80u - M) * 0x01010101u;
+        return make_uint2(((w0 << 1) + Kc) ^ 0x80808080u, ((w1 << 1) + Kc) ^ 0x80808080u);
+    }
+}
+
+// RDNA2 (gfx103x): LDS-tiled TN=32 Q8 sdot4 (__dp4a) grouped expert kernel (s_q[32][256] = 8 KiB + s_sc[32][4] = 512 B + s_tab[512] = 2 KiB -> 10.5 KiB LDS, RB = 2 rows/warp, 256 threads = 16 rows/block).
+// Supports all codecs including ODCE8 codes 9..13 (exact integer codes via i8_decode8<C>, 4x MAC rate on RDNA2 via v_dot4_i32_i8).
+template <bool DN, int L = 0>
+__global__ void __launch_bounds__(256) k_grouped_rdna2_q8_t32(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+                                                               const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
+                                                               const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const Q8Blk* __restrict__ act,
+                                                               float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+    __shared__ __align__(16) uint32_t s_q[32][64];   // [t][lane * 2 + w] -> 256 int8s = 64 u32s per token per superblock (8 KiB)
+    __shared__ __align__(16) float    s_sc[32][4];   // [t][group 0..3] (512 B)
+    __shared__ __align__(16) uint32_t s_tab[512];    // E8P table (2 KiB)
+    const int tile = blockIdx.y;
+    if (tile >= ntiles[0]) return;
+    const int e = tile_e[tile], jt = tile_j[tile];
+    const int e_glob = layer_base + e;
+    const ExpertDesc d = desc[e_glob];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
+    if (!slab) return;
+    const int start = exp_start[e] + jt * 32;
+    const int cnt = min(32, exp_cnt[e] - jt * 32);
+    if (cnt <= 0) return;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = (blockIdx.x * 8 + warp) * 2;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    int pp[32];
+    for (int t = 0; t < cnt; ++t) pp[t] = perm[start + t];
+
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        constexpr int SBB = sb_bytes(C);
+        constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
+        fill_tab<C, L>(s_tab, e8p, tid, 256);
+        const int nsb = K >> 8, ngr = K >> 6, g = lane >> 3, in_g = (lane & 7) * 8;
+        const uint8_t* wr0 = wbase + static_cast<size_t>(min(row0, rows - 1)) * nsb * SBB;
+        const uint8_t* wr1 = wbase + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * SBB;
+
+        float acc0[32], acc1[32];
+#pragma unroll
+        for (int t = 0; t < 32; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+#pragma unroll 1
+        for (int sb = 0; sb < nsb; ++sb) {
+            for (int t = warp; t < cnt; t += 8) {
+                const size_t a_row = static_cast<size_t>(DN ? pp[t] : pp[t] / top_k);
+                const Q8Blk* blk = act + a_row * ngr + sb * 4 + g;
+                const uint2 qv = *reinterpret_cast<const uint2*>(blk->qs + in_g);
+                s_q[t][lane * 2 + 0] = qv.x;
+                s_q[t][lane * 2 + 1] = qv.y;
+                if ((lane & 7) == 0) s_sc[t][g] = blk->d;
+            }
+            __syncthreads();
+            if (row0 < rows) {
+                const uint8_t* blk0 = wr0 + static_cast<size_t>(sb) * SBB;
+                const uint8_t* blk1 = wr1 + static_cast<size_t>(sb) * SBB;
+                const float eff0 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk0)))) * div255(blk0[2 + g]) * kHalfScale;
+                const float eff1 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk1)))) * div255(blk1[2 + g]) * kHalfScale;
+                uint32_t w00, w01, w10, w11;
+                unpack8<C, L>(blk0, lane, s_tab, w00, w01);
+                unpack8<C, L>(blk1, lane, s_tab, w10, w11);
+                const uint2 q0 = rdna2_i8_decode8<C>(w00, w01);
+                const uint2 q1 = rdna2_i8_decode8<C>(w10, w11);
+                for (int t = 0; t < cnt; ++t) {
+                    const int x0 = static_cast<int>(s_q[t][lane * 2 + 0]);
+                    const int x1 = static_cast<int>(s_q[t][lane * 2 + 1]);
+                    const int is0 = __dp4a(static_cast<int>(q0.y), x1, __dp4a(static_cast<int>(q0.x), x0, 0));
+                    const int is1 = __dp4a(static_cast<int>(q1.y), x1, __dp4a(static_cast<int>(q1.x), x0, 0));
+                    const float xs = s_sc[t][g];
+                    acc0[t] = fmaf(eff0 * xs, static_cast<float>(is0), acc0[t]);
+                    acc1[t] = fmaf(eff1 * xs, static_cast<float>(is1), acc1[t]);
+                }
+            }
+            __syncthreads();
+        }
+        if (row0 < rows) {
+            for (int t = 0; t < cnt; ++t) {
+                const float v0 = warp_sum(acc0[t]);
+                const float v1 = warp_sum(acc1[t]);
+                if (lane == 0) {
+                    out[static_cast<size_t>(pp[t]) * rows + row0] = v0;
+                    if (row0 + 1 < rows) out[static_cast<size_t>(pp[t]) * rows + row0 + 1] = v1;
+                }
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------- tensor-core grouped kernels (prefill)
 // out[pair][r] = W_row(r) . x(pair) for the pairs of one expert tile.  The weights of a 64-row block are decoded to fp16 INTEGERS (exact: ternary, E8P, S8_K q, the doubled S3..S6_K q), the float
 // activations come pre-split by k_split_act into fp16 terms (hi + lo = 22 bits, mid for the 3-term mode, MODE & 4: hi only) with a power-of-two scale per 64-group; the tensor cores form the
@@ -1916,6 +2014,35 @@ void grouped_free(GroupWork& w) {
     cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
     cudaFree(w.code_tile_e); cudaFree(w.code_tile_j); cudaFree(w.code_ntiles);
     w = GroupWork{};
+}
+
+bool is_rdna2_device(int device) {
+#if defined(STRATA_USE_HIP)
+    cudaDeviceProp dp{};
+    return cudaGetDeviceProperties(&dp, device < 0 ? 0 : device) == cudaSuccess &&
+           std::strncmp(dp.gcnArchName, "gfx103", 6) == 0;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+void rdna2_grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
+                         cudaStream_t s, int host_ntiles) {
+    if (host_ntiles == 0) return;
+    int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    if (host_ntiles > 0 && w.n_exp <= 256) max_tiles = std::min(max_tiles, host_ntiles);
+    const dim3 grid((2 * I + 15) / 16, max_tiles);
+    (lut_mode() != 0 ? k_grouped_rdna2_q8_t32<false, 1> : k_grouped_rdna2_q8_t32<false, 0>)<<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+}
+
+void rdna2_grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
+                         cudaStream_t s, int host_ntiles) {
+    if (host_ntiles == 0) return;
+    int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    if (host_ntiles > 0 && w.n_exp <= 256) max_tiles = std::min(max_tiles, host_ntiles);
+    const dim3 grid((D + 15) / 16, max_tiles);
+    (lut_mode() != 0 ? k_grouped_rdna2_q8_t32<true, 1> : k_grouped_rdna2_q8_t32<true, 0>)<<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
 void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {

@@ -75,7 +75,7 @@ jobs:
       - name: Configure & build q4lite HIP
         run: |
           cmake -S engine/src/q4lite -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1030;gfx1100;gfx1151;gfx1201" \
+            -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201" \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm
           cmake --build build-hip --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j "$(nproc)"
       - name: Run CPU SpecMoEOff++ test
