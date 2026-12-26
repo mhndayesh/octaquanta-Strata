@@ -1,6 +1,8 @@
 # OctaQuanta (`ODCE8`) — Strata Fork
 
-![Status: Experimental](https://img.shields.io/badge/status-experimental-orange)
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF Strata Models](https://img.shields.io/badge/Hugging%20Face-Strata%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF GGUF Models](https://img.shields.io/badge/Hugging%20Face-GGUF%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub llama.cpp Fork](https://img.shields.io/badge/GitHub-octaquanta--llama.cpp-181717?logo=github)](https://github.com/mhndayesh/octaquanta-llama.cpp)
+
+![OctaQuanta (ODCE8) Tier 2 v4](assets/benchmarks/octaquanta_v4_hero.png)
 
 > [!WARNING]
 > **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` tensor layouts, runtime flags, and benchmarks may evolve.
