@@ -34,13 +34,22 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 - **Wide 16-bit QTIP loads & E8P12 LDS bit-31 parity (`S-003`):** Moves `E8P12` (code `11`) 2 KiB LUT to LDS with bit-31 parity (`PF32 1.619 → 1.223 ms`, `1.32×` faster); keeps `QTIP` (codes `12/13`) `256 B` LUT in `__constant__` with wide aligned 16-bit window loads (`+9.0%` decode, `+3.0%` prefill on RDNA4).
 - **1-GPU `gdn_s4` trunk compaction (`STRATA_Q4_TRUNK_COMPACT=gdn_s4`):** Opt-in load-time compaction keeping `hyper_connection` and `shared_expert` in `S8_K` while shrinking GDN trunk projections to fit all `10,240/10,240` full-3-bit experts on a single 16 GB GPU (`16/16`, `0 loops`).
 
+### Quantization Algorithm Upgrades (`OctaQuanta` Tier 1 & Tier 2)
+All Tier 2 (`v4`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwen4_strata_v2.py`) with:
+- **Exact Voronoi boundary projection + Panel-64 multi-pass LDL-CD (`cd_sweeps=2`):** Replaces the `0.90×` shrink/zero fallback (`T-003`).
+- **Per-64 Hessian-weighted optimal scales + 2-pass Gauss-Seidel refit:** Uses `.strata v1.1` `fp16 D + 4× u8` sub-scales with zero extra bytes (`T-004`).
+- **Diverse train-only closed-loop calibration (`T-005`):** Propagates quantized activations layer-to-layer so downstream routers adapt.
+- **Global Dyer-Zemel MCKP sensitivity knapsack (`T-006`):** Allocates `E8P12` vs `QTIP-3.0` separately for `gate/up` and `down` projections across all 40 layers (`v4_mix_e8p12_qtip30`).
+- **Gaussian-matched codecs (`T-008`, `T-009`):** `E8P12` (`code 11`, `65,536/65,536` unique points, replacing degenerate `S2_E8P` `13,185` pts) and `QTIP-2.5/3.0` (`code 12/13`, `S=256` trellis + `256 B` Gaussian LUT).
+- **Export & stability fixes (`T-015`, `T-017`):** `(device.type, index)` device cache isolation in Python packers, `use_gptq=False` identity-Hessian fast path, and per-`buft` `odce8_rht_signs_by_buft` in `octaquanta-llama.cpp`.
+
 ---
 
 ## 2. 4-Vendor + CPU Support & Verification Matrix
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `170.7 t/s` / `3,494 t/s`) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `173.0 t/s` / `3,723.8 t/s`) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
 | **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
 | **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
@@ -119,14 +128,17 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ## 5. Verified Benchmark Reference (Dual 16 GB AMD RX 9070 XT)
 
-| Model & Setup | 16-Prompt *(loops)* | **Prefill** *(reading, `pp512`)* | **Decode** *(typing, `tg128`)* | **Avg 16-Prompt Decode** *(peak)* | Hot-Cache Hit Rate |
-|---|---:|---:|---:|---:|---|
-| **`v4_mix_e8p12_qtip30`** (`13.709 GB`, 1 GPU, `10,240/0` VRAM, `ACT_Q8=1`, `tiered=32768`, `MTP(2) Q4_G64 full`) | **16/16** (`0`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
-| **`v4_mix_e8p12_qtip30`** (`13.709 GB`, 1 GPU, `10,240/0` VRAM, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`0`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
-| **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** *(153.10 peak)* | `359` exp (`14.30%`) |
-| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** *(116.40 peak)* | `2,143+1,812` exp (`48.75%/62.28%`) |
-| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` *(plain)* | **16/16** (`0`) | **1,782.56 t/s** | **76.49 t/s** | **76.47 t/s** | `2,143+1,812` exp (`47.75%/61.73%`) |
-| **`v2_int8`** (`OQ3_HQ`), 1 GPU `gdn_s4` (`10,240/0` VRAM) | **16/16** (`0`) | **1,801.24 t/s** | **84.85 t/s** | **86.59 t/s** | `0` *(all in VRAM)* |
+| Model & Setup | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL *(vs FP8 `7.2061` / Q4 `7.1628`)* | **Prefill** *(`pp512`)* | **Decode** *(`tg128`)* | **Avg 16-Prompt** | Hot-Cache Hit Rate |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `MTP(2) 32k`) | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 t/s** | **173.0 t/s** | `0` *(all in VRAM)* |
+| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | `14.28%` | `7.7112` (`+0.51`) | **3,619.7 t/s** | **105.5 t/s** | **109.2 t/s** | `0` *(all in VRAM)* |
+| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `MTP(2) full`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
+| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
+| **`v4_qtip25`** (`13.88 GB`, 1 GPU, `10,240/0`, `ACT_Q8=1`, `MTP(2) Q4`) | `15/16` (`1`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,320.4 t/s** | **129.1 t/s** | **141.8 t/s** | `0` *(all in VRAM)* |
+| **`v4_qtip30`** (`15.89 GB`, 1 GPU, `9,525/715` spill, `plain s6`) | `15/16` (`0`) | **7.11%** | **`7.2318`** (`+0.03`) | `271.3 t/s` | `60.0 t/s` | `61.5 t/s` | `715` host spill |
+| **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `8.0946` (`+0.89`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** | `359` exp (`14.30%`) |
+| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `7.5018` (`+0.30`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** | `2,143+1,812` exp |
+| **`v2_int8`** (`OQ3_HQ`), 1 GPU `gdn_s4` (`10,240/0` VRAM) | **16/16** (`0`) | — | `7.5018` (`+0.30`) | **1,801.24 t/s** | **84.85 t/s** | **86.59 t/s** | `0` *(all in VRAM)* |
 
 ---
 
