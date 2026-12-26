@@ -1,5 +1,8 @@
 # OctaQuanta (`ODCE8`) — Cross-Vendor Strata Standard
 
+> [!NOTE]
+> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:** Full codepath and 9-arch build support covers RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.strata` files. **Limitation:** no real RDNA2 or RDNA3 hardware benchmarks have been measured yet — all published speed numbers were measured on **RX 9070 XT (`gfx1201`)**.
+
 Canonical specification, backend support matrix, build instructions, runtime flags, and verification status for **`ODCE8`** (2-bit/3-bit E8 Voronoi lattice quantization + Kronecker RHT) across all 4 Strata GPU backends (**NVIDIA CUDA**, **AMD ROCm/HIP**, **Intel Arc SYCL**, **Apple Silicon Metal**) and **CPU offload** (**x86-64 AVX2 / AVX-512**, **ARM64 NEON / scalar**).
 
 ---

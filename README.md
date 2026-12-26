@@ -7,6 +7,11 @@
 > [!WARNING]
 > **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` tensor layouts, runtime flags, and benchmarks may evolve.
 
+> [!NOTE]
+> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:**
+> Full build & kernel support is included for **AMD RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT) and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.strata` model files** (`10.5 KiB` LDS `sdot4` tiled prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, bit-exact Test M parity).
+> **Limitation:** **No real RDNA2 or RDNA3 hardware benchmarks have been measured yet** — all published live speed numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. RDNA2/RDNA3 paths were verified via 9-arch fatbin compilation, ISA inspection, and forced-kernel execution on RDNA4. Community RDNA2/RDNA3 benchmark reports are welcome.
+
 Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`) — with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
 
 > **Compatibility Notice:** OctaQuanta `.strata v1.1` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF).
