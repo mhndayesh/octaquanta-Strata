@@ -58,8 +58,13 @@ const uint64_t* odce8_2b_lut_dev(int device = -1);
 // ODCE8 fused RHT_inv(I) -> silu(g)*u -> RHT_fwd(I) reading gu [P, 2I] -> float or Q8Blk.
 void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s);
 // ODCE8 weighted expert sum -> RHT_inv(D) + sh_y * sigmoid(sg) -> y_out (and optional hc_inject into h).
+// When y_remote != nullptr (Expert-Parallel MoE), sums only local experts ridx < ep_split and adds y_remote[t, i] before RHT_inv.
 void odce8_moe_merge_rht_inv(const float* ye, const float* rw, const float* sh_y, const float* sg, const int8_t* signs,
-                             float* y_out, const float* raw, float* h, int N, int top_k, int D, int hc, bool fuse_inject, cudaStream_t s);
+                             float* y_out, const float* raw, float* h, int N, int top_k, int D, int hc, bool fuse_inject, cudaStream_t s,
+                             const int* ridx = nullptr, int ep_split = -1, const float* y_remote = nullptr);
+// Expert-Parallel partial reduction: y_part[t, d] = sum_{k: ridx[t,k] in [exp_start, exp_end)} rw[t,k] * ye[(t*top_k+k)*D + d].
+void ep_reduce_ye(const float* ye, const float* rw, const int* ridx, int exp_start, int exp_end,
+                  float* y_part, int N, int top_k, int D, cudaStream_t s);
 // Q8_1(x) per 64-block, with an FWHT-128 first when `fwht` (K % 128 == 0).  out: [M, K/64] blocks.
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s);
 

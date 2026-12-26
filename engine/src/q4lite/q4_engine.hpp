@@ -111,6 +111,9 @@ public:
     bool eager_spec_ok(int N) const;
     bool attach_stage1(std::unique_ptr<Q4Engine> s1, std::string& err);
     bool has_stage1() const { return stage1_ != nullptr; }
+    bool attach_ep1(const GpuModel& ep_model, int dev1, int split_e, std::string& err);
+    bool has_ep1() const { return ep1_ != nullptr; }
+    bool ep1_p2p() const;
     bool forward_from_h(const float* h_host_in, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
     bool forward_spec_from_h(const float* h_host_in, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
     int host_experts() const { return m_ ? (m_->experts_host + (stage1_ && stage1_->m_ ? stage1_->m_->experts_host : 0)) : 0; }
@@ -168,7 +171,9 @@ public:
 
 private:
     struct Impl;
+    struct EpPeer;
     std::unique_ptr<Impl> p_;
+    std::unique_ptr<EpPeer> ep1_;
     std::unique_ptr<Q4Engine> stage1_;
     float* h_pipe_buf_ = nullptr;
     size_t h_pipe_cap_ = 0;

@@ -90,10 +90,11 @@ struct Opts {
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
 #if defined(STRATA_USE_HIP)
-    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, ep_gpu2 = -1, ep_split = -1, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, top = 256, spec = 2, kv_format = 0;
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, ep_gpu2 = -1, ep_split = -1, top = 256, spec = 2, kv_format = 0;
 #endif
+    bool ep_gpu2_auto = false;
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
@@ -173,6 +174,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--gpu") o.device = std::atoi(next());
         else if (a == "--gpu2") o.gpu2 = std::atoi(next());
         else if (a == "--split-layer") o.split_layer = std::atoi(next());
+        else if (a == "--ep-gpu2") {
+            const std::string v = next();
+            if (v == "auto") o.ep_gpu2_auto = true;
+            else o.ep_gpu2 = std::atoi(v.c_str());
+        }
+        else if (a == "--ep-split") o.ep_split = std::atoi(next());
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
@@ -607,6 +614,36 @@ int main(int argc, char** argv) {
     }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     const bool use_gpu2 = (o.gpu2 >= 0);
+    int ep_dev1 = o.ep_gpu2;
+    if (o.ep_gpu2_auto) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) ep_dev1 = (o.device == 0) ? 1 : 0;
+        else ep_dev1 = -1;
+    }
+    const bool use_ep2 = (ep_dev1 >= 0);
+    if (use_gpu2 && use_ep2) { std::fprintf(stderr, "cannot combine --gpu2 and --ep-gpu2\n"); return 2; }
+    if (use_ep2 && ep_dev1 == o.device) { std::fprintf(stderr, "--ep-gpu2 must differ from --device\n"); return 2; }
+    int ep_split_e = f.cfg().n_exp;
+    if (use_ep2) {
+        const uint64_t f0 = q4_free_device_bytes(o.device);
+        const uint64_t f1 = q4_free_device_bytes(ep_dev1);
+        const uint64_t r0 = std::min<uint64_t>(f0 / 2, static_cast<uint64_t>(5ull << 30));  // reserve room for trunk + KV on GPU 0
+        const uint64_t r1 = std::min<uint64_t>(f1 / 3, static_cast<uint64_t>(2ull << 30));  // reserve room for EP scratch on GPU 1
+        const uint64_t a0 = (f0 > r0) ? (f0 - r0) : 1;
+        const uint64_t a1 = (f1 > r1) ? (f1 - r1) : 1;
+        if (o.ep_split > 0) {
+            ep_split_e = std::max(1, std::min(f.cfg().n_exp - 1, o.ep_split));
+        } else {
+            const int raw = static_cast<int>((static_cast<double>(f.cfg().n_exp) * static_cast<double>(a0)) / static_cast<double>(a0 + a1));
+            const int rounded = ((raw + 4) / 8) * 8;
+            ep_split_e = std::max(f.cfg().n_exp / 4, std::min((3 * f.cfg().n_exp) / 4, rounded));
+        }
+        el_mode = 0;
+        lo.exp_start = 0;
+        lo.exp_end = ep_split_e;
+        std::printf("[OctaQuanta ODCE8 EP] Expert-Parallel: GPU %d experts [0, %d), GPU %d experts [%d, %d)\n",
+                    o.device, ep_split_e, ep_dev1, ep_split_e, f.cfg().n_exp);
+    }
     int split_layer = f.cfg().n_layers;
     if (use_gpu2) {
         if (o.gpu2 == o.device) { std::fprintf(stderr, "--gpu2 must differ from --device\n"); return 2; }
@@ -817,6 +854,31 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    GpuModel ep_model;
+    if (use_ep2) {
+        LoadOptions lo_ep;
+        lo_ep.device = ep_dev1;
+        lo_ep.load_experts = false;
+        lo_ep.experts_only = true;
+        lo_ep.layer_start = 0;
+        lo_ep.layer_end = f.cfg().n_layers;
+        lo_ep.exp_start = ep_split_e;
+        lo_ep.exp_end = f.cfg().n_exp;
+        if (!ep_model.load(f, lo_ep, err)) { std::fprintf(stderr, "load(ep1): %s\n", err.c_str()); return 1; }
+        const uint64_t freeb_ep = q4_free_device_bytes(ep_dev1);
+        const uint64_t res_ep = std::max<uint64_t>(o.vram_reserve_mb, 1536ull) * (1ull << 20);
+        ExpertPlan plan_ep;
+        plan_ep.vram_budget = freeb_ep > res_ep ? freeb_ep - res_ep : 0;
+        std::string how_ep = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan_ep.order, how_ep)) { std::fprintf(stderr, "expert order(ep1): %s\n", how_ep.c_str()); return 1; }
+        if (!ep_model.load_experts(f, plan_ep, err)) { std::fprintf(stderr, "load experts(ep1): %s\n", err.c_str()); return 1; }
+        if (!eng.attach_ep1(ep_model, ep_dev1, ep_split_e, err)) { std::fprintf(stderr, "attach_ep1: %s\n", err.c_str()); return 1; }
+        std::printf("[OctaQuanta ODCE8 EP] mode=%s | gpu%d=%d/%d | gpu%d=%d/%d | total=%d VRAM, %d host\n",
+                    eng.ep1_p2p() ? "P2P" : "WDDM-pinned",
+                    o.device, model.experts_vram, model.experts_vram + model.experts_host,
+                    ep_dev1, ep_model.experts_vram, ep_model.experts_vram + ep_model.experts_host,
+                    model.experts_vram + ep_model.experts_vram, model.experts_host + ep_model.experts_host);
+    }
     GpuModel model2;
     if (use_gpu2) {
         LoadOptions lo2 = lo;

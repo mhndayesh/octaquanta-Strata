@@ -857,6 +857,7 @@ void Q4Engine::destroy() {
     if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
     if (I.ev_fork) { cudaEventDestroy(I.ev_fork); I.ev_fork = nullptr; }
     if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
+    ep1_.reset();
     stage1_.reset();
     if (h_pipe_buf_) { cudaFreeHost(h_pipe_buf_); h_pipe_buf_ = nullptr; h_pipe_cap_ = 0; }
     h_pipe_in_ = nullptr;
@@ -969,6 +970,161 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     const size_t HD = m_->cfg.hcD();
     out.resize(static_cast<size_t>(rows) * HD);
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
+}
+
+struct Q4Engine::EpPeer {
+    const GpuModel* model = nullptr;
+    int dev0 = 0;
+    int dev1 = -1;
+    int split_e = 0;
+    bool use_p2p = false;
+    cudaStream_t s1 = nullptr;
+    cudaStream_t s_xfer0 = nullptr;
+    cudaEvent_t ev_in0 = nullptr;
+    cudaEvent_t ev_in_h = nullptr;
+    cudaEvent_t ev_out1 = nullptr;
+    // GPU 0 remote receive buffer
+    float* d_y_remote0 = nullptr;
+    // GPU 1 scratch
+    int* ridx1 = nullptr;
+    float* rw1 = nullptr;
+    float* x_rht1 = nullptr;
+    gpu::Q8Blk* q8x1 = nullptr;
+    float* gu1 = nullptr;
+    float* act1 = nullptr;
+    gpu::Q8Blk* q8a1 = nullptr;
+    float* ye1 = nullptr;
+    float* y_part1 = nullptr;
+    MoeScratch moe1;
+    // Pinned host staging (Windows WDDM-safe, zero P2P)
+    int* h_ridx = nullptr;
+    float* h_rw = nullptr;
+    float* h_xrht = nullptr;
+    gpu::Q8Blk* h_q8x = nullptr;
+    float* h_y_part = nullptr;
+    size_t max_tokens = 0;
+    size_t oq8_m = 0;
+
+    void destroy() {
+        if (dev1 >= 0 && cudaSetDevice(dev1) == cudaSuccess) {
+            if (s1) { cudaStreamSynchronize(s1); cudaStreamDestroy(s1); s1 = nullptr; }
+            if (ev_out1) { cudaEventDestroy(ev_out1); ev_out1 = nullptr; }
+            if (ridx1) { cudaFree(ridx1); ridx1 = nullptr; }
+            if (rw1) { cudaFree(rw1); rw1 = nullptr; }
+            if (x_rht1) { cudaFree(x_rht1); x_rht1 = nullptr; }
+            if (q8x1) { cudaFree(q8x1); q8x1 = nullptr; }
+            if (gu1) { cudaFree(gu1); gu1 = nullptr; }
+            if (act1) { cudaFree(act1); act1 = nullptr; }
+            if (q8a1) { cudaFree(q8a1); q8a1 = nullptr; }
+            if (ye1) { cudaFree(ye1); ye1 = nullptr; }
+            if (y_part1) { cudaFree(y_part1); y_part1 = nullptr; }
+            if (moe1.ctr) { cudaFree(moe1.ctr); moe1.ctr = nullptr; }
+            gpu::grouped_free(moe1.gw);
+        }
+        if (cudaSetDevice(dev0) == cudaSuccess) {
+            if (s_xfer0) { cudaStreamSynchronize(s_xfer0); cudaStreamDestroy(s_xfer0); s_xfer0 = nullptr; }
+            if (ev_in0) { cudaEventDestroy(ev_in0); ev_in0 = nullptr; }
+            if (ev_in_h) { cudaEventDestroy(ev_in_h); ev_in_h = nullptr; }
+            if (d_y_remote0) { cudaFree(d_y_remote0); d_y_remote0 = nullptr; }
+        }
+        if (h_ridx) { cudaFreeHost(h_ridx); h_ridx = nullptr; }
+        if (h_rw) { cudaFreeHost(h_rw); h_rw = nullptr; }
+        if (h_xrht) { cudaFreeHost(h_xrht); h_xrht = nullptr; }
+        if (h_q8x) { cudaFreeHost(h_q8x); h_q8x = nullptr; }
+        if (h_y_part) { cudaFreeHost(h_y_part); h_y_part = nullptr; }
+        model = nullptr;
+        dev1 = -1;
+    }
+    ~EpPeer() { destroy(); }
+};
+
+bool Q4Engine::ep1_p2p() const { return ep1_ && ep1_->use_p2p; }
+
+bool Q4Engine::attach_ep1(const GpuModel& ep_model, int dev1, int split_e, std::string& err) {
+    if (!m_ || !p_) { err = "attach_ep1: engine not initialised"; return false; }
+    if (!m_->odce8_rht) { err = "attach_ep1: Expert-Parallel currently supports ODCE8 models only"; return false; }
+    if (dev1 == opt.device) { err = "attach_ep1: ep-gpu2 must differ from --device"; return false; }
+    if (stage1_) { err = "attach_ep1: cannot combine --gpu2 and --ep-gpu2"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    if (split_e <= 0 || split_e >= c.n_exp) { err = "attach_ep1: invalid ep split"; return false; }
+    auto ep = std::make_unique<EpPeer>();
+    ep->model = &ep_model;
+    ep->dev0 = opt.device;
+    ep->dev1 = dev1;
+    ep->split_e = split_e;
+    const size_t M = static_cast<size_t>(opt.max_tokens);
+    const size_t D = static_cast<size_t>(c.D);
+    const size_t K = static_cast<size_t>(c.top_k);
+    const size_t I_m = static_cast<size_t>(c.I_moe);
+    ep->max_tokens = M;
+    static const bool force_r2_pf = [] { const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF"); return e && e[0] == '1'; }();
+    ep->oq8_m = (gpu::is_rdna2_device(dev1) || force_r2_pf) ? M : std::min<size_t>(M, 16);
+
+    // P2P on Linux (HIP/CUDA) and Windows CUDA when both directions are supported.
+    // Never enable direct P2P on Windows ROCm (WDDM safety).
+#if !(defined(STRATA_USE_HIP) && defined(_WIN32))
+    if (!std::getenv("STRATA_EP_NO_P2P") || std::getenv("STRATA_EP_NO_P2P")[0] != '1') {
+        int c01 = 0, c10 = 0;
+        if (cudaDeviceCanAccessPeer(&c01, ep->dev0, ep->dev1) == cudaSuccess &&
+            cudaDeviceCanAccessPeer(&c10, ep->dev1, ep->dev0) == cudaSuccess && c01 && c10) {
+            cudaSetDevice(ep->dev0);
+            const cudaError_t e0 = cudaDeviceEnablePeerAccess(ep->dev1, 0);
+            if (e0 == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            cudaSetDevice(ep->dev1);
+            const cudaError_t e1 = cudaDeviceEnablePeerAccess(ep->dev0, 0);
+            if (e1 == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            ep->use_p2p = ((e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
+                           (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled));
+        }
+    }
+#endif
+
+    // GPU 0 buffers
+    if (!cu_ok(cudaSetDevice(ep->dev0), "cudaSetDevice(ep dev0)", err)) return false;
+    if (!cu_ok(cudaStreamCreateWithFlags(&ep->s_xfer0, cudaStreamNonBlocking), "ep s_xfer0", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&ep->ev_in0, cudaEventDisableTiming), "ep ev_in0", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&ep->ev_in_h, cudaEventDisableTiming), "ep ev_in_h", err) ||
+        !dalloc(&ep->d_y_remote0, M * D, "ep d_y_remote0", err)) return false;
+
+    // Pinned host buffers (always allocated for non-P2P WDDM path)
+    if (!ep->use_p2p) {
+        if (!cu_ok(cudaMallocHost(reinterpret_cast<void**>(&ep->h_ridx), M * K * sizeof(int)), "ep h_ridx", err) ||
+            !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&ep->h_rw), M * K * sizeof(float)), "ep h_rw", err) ||
+            !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&ep->h_xrht), M * D * sizeof(float)), "ep h_xrht", err) ||
+            !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&ep->h_q8x), ep->oq8_m * (D / 64) * sizeof(gpu::Q8Blk)), "ep h_q8x", err) ||
+            !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&ep->h_y_part), M * D * sizeof(float)), "ep h_y_part", err)) return false;
+    }
+
+    // GPU 1 buffers & kernel tables
+    if (!cu_ok(cudaSetDevice(ep->dev1), "cudaSetDevice(ep dev1)", err)) return false;
+    if (!gpu::moe_init(ep->dev1)) { err = "attach_ep1: moe_init(dev1) failed"; return false; }
+    if (!cu_ok(cudaStreamCreateWithFlags(&ep->s1, cudaStreamNonBlocking), "ep s1", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&ep->ev_out1, cudaEventDisableTiming), "ep ev_out1", err) ||
+        !dalloc(&ep->ridx1, M * K, "ep ridx1", err) ||
+        !dalloc(&ep->rw1, M * K, "ep rw1", err) ||
+        !dalloc(&ep->x_rht1, M * D, "ep x_rht1", err) ||
+        !dalloc(&ep->q8x1, ep->oq8_m * (D / 64), "ep q8x1", err) ||
+        !dalloc(&ep->gu1, M * K * 2 * I_m, "ep gu1", err) ||
+        !dalloc(&ep->act1, M * K * I_m, "ep act1", err) ||
+        !dalloc(&ep->q8a1, ep->oq8_m * K * (I_m / 64), "ep q8a1", err) ||
+        !dalloc(&ep->ye1, M * K * D, "ep ye1", err) ||
+        !dalloc(&ep->y_part1, M * D, "ep y_part1", err) ||
+        !dalloc(&ep->moe1.ctr, 32, "ep moe1.ctr", err)) return false;
+    cudaMemset(ep->moe1.ctr, 0, 32 * sizeof(int));
+    if (!gpu::grouped_alloc(ep->moe1.gw, static_cast<int>(M * K), c.n_exp)) {
+        err = "attach_ep1: grouped_alloc(dev1) failed";
+        return false;
+    }
+    ep->moe1.tc = gpu::grouped_tc_available(ep->dev1) && opt.moe_tc != 0;
+    ep->moe1.tc_min_n = p_->moe.tc_min_n;
+    ep->moe1.tc_mode = p_->moe.tc_mode;
+    ep->moe1.tc_mask = 0;
+    for (int i = 0; i < 16; ++i) if (ep_model.has_code[i]) ep->moe1.tc_mask |= (1u << i);
+    // Restore device 0
+    if (!cu_ok(cudaSetDevice(ep->dev0), "cudaSetDevice(restore dev0)", err)) return false;
+    p_->graphs = false;
+    ep1_ = std::move(ep);
+    return true;
 }
 
 bool Q4Engine::attach_stage1(std::unique_ptr<Q4Engine> s1, std::string& err) {
@@ -1743,20 +1899,94 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     static const bool force_r2_pf = [] { const char* e = std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF"); return e && e[0] == '1'; }();
                     const bool use_tc_path = !(force_r2_pf && N >= 16) && eff_grp_min > 0 && I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
                     const bool use_r2_q8_pf = odce8_act_q8 && (gpu::is_rdna2_device(opt.device) || force_r2_pf) && !use_tc_path && N >= 16 && I.moe.gw.perm && I.odce8_q8x && I.odce8_q8a;
-                    if (use_r2_q8_pf) {
-                        const int lb = il * c.n_exp;
-                        const int P = N * c.top_k;
-                        const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
-                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                    const bool use_q8_dec = !use_r2_q8_pf && odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a;
+                    const int lb = il * c.n_exp;
+                    const int P = N * c.top_k;
+                    const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
+                    if (use_r2_q8_pf) gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                    else if (use_q8_dec) gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                    else gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+
+                    const bool ep_active = (ep1_ != nullptr && !I.batch && !I.seg && !m_->stager);
+                    if (ep_active) {
+                        EpPeer& ep = *ep1_;
+                        const size_t ridx_b = static_cast<size_t>(P) * sizeof(int);
+                        const size_t rw_b = static_cast<size_t>(P) * sizeof(float);
+                        const size_t xr_b = static_cast<size_t>(N) * D * sizeof(float);
+                        const size_t q8x_b = static_cast<size_t>(N) * (D / 64) * sizeof(gpu::Q8Blk);
+                        const bool send_q8 = (use_r2_q8_pf || use_q8_dec) && (static_cast<size_t>(N) <= ep.oq8_m);
+                        cudaEventRecord(ep.ev_in0, st);
+                        cudaStreamWaitEvent(ep.s_xfer0, ep.ev_in0, 0);
+                        if (ep.use_p2p) {
+                            cudaMemcpyPeerAsync(ep.ridx1, ep.dev1, I.ridx, ep.dev0, ridx_b, ep.s_xfer0);
+                            cudaMemcpyPeerAsync(ep.rw1, ep.dev1, I.rw, ep.dev0, rw_b, ep.s_xfer0);
+                            if (send_q8) cudaMemcpyPeerAsync(ep.q8x1, ep.dev1, I.odce8_q8x, ep.dev0, q8x_b, ep.s_xfer0);
+                            else cudaMemcpyPeerAsync(ep.x_rht1, ep.dev1, I.x_rht, ep.dev0, xr_b, ep.s_xfer0);
+                            cudaEventRecord(ep.ev_in_h, ep.s_xfer0);
+                        } else {
+                            cudaMemcpyAsync(ep.h_ridx, I.ridx, ridx_b, cudaMemcpyDeviceToHost, ep.s_xfer0);
+                            cudaMemcpyAsync(ep.h_rw, I.rw, rw_b, cudaMemcpyDeviceToHost, ep.s_xfer0);
+                            if (send_q8) cudaMemcpyAsync(ep.h_q8x, I.odce8_q8x, q8x_b, cudaMemcpyDeviceToHost, ep.s_xfer0);
+                            else cudaMemcpyAsync(ep.h_xrht, I.x_rht, xr_b, cudaMemcpyDeviceToHost, ep.s_xfer0);
+                            cudaEventRecord(ep.ev_in_h, ep.s_xfer0);
+                        }
+                        // Overlap GPU 0 local experts [0, split_e) with input transfer
+                        if (use_r2_q8_pf) {
+                            gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, eff_slabs, P, st);
+                            gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
+                            gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
+                            gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, eff_slabs, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
+                        } else if (use_q8_dec) {
+                            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
+                        } else {
+                            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, false);
+                        }
+                        // Wait for inputs to reach host (non-P2P), then launch GPU 1 remote experts [split_e, n_exp)
+                        if (!ep.use_p2p) cudaEventSynchronize(ep.ev_in_h);
+                        cudaSetDevice(ep.dev1);
+                        if (ep.use_p2p) {
+                            cudaStreamWaitEvent(ep.s1, ep.ev_in_h, 0);
+                        } else {
+                            cudaMemcpyAsync(ep.ridx1, ep.h_ridx, ridx_b, cudaMemcpyHostToDevice, ep.s1);
+                            cudaMemcpyAsync(ep.rw1, ep.h_rw, rw_b, cudaMemcpyHostToDevice, ep.s1);
+                            if (send_q8) cudaMemcpyAsync(ep.q8x1, ep.h_q8x, q8x_b, cudaMemcpyHostToDevice, ep.s1);
+                            else cudaMemcpyAsync(ep.x_rht1, ep.h_xrht, xr_b, cudaMemcpyHostToDevice, ep.s1);
+                        }
+                        const GpuModel& m1 = *ep.model;
+                        const bool r2_1 = (gpu::is_rdna2_device(ep.dev1) || force_r2_pf) && !use_tc_path && N >= 16 && ep.moe1.gw.perm && send_q8;
+                        if (r2_1) {
+                            gpu::rdna2_grouped_route(ep.moe1.gw, ep.ridx1, m1.d_experts, lb, m1.d_slab_ptrs, P, ep.s1);
+                            gpu::rdna2_grouped_gu_q8(ep.moe1.gw, m1.d_sec4, m1.d_experts, lb, m1.d_slab_ptrs, P, c.top_k, D, c.I_moe, ep.q8x1, ep.gu1, ep.s1);
+                            gpu::odce8_moe_act(ep.gu1, m1.d_rht_signs_512, ep.q8a1, true, N, c.top_k, c.I_moe, ep.s1);
+                            gpu::rdna2_grouped_dn_q8(ep.moe1.gw, m1.d_sec4, m1.d_experts, lb, m1.d_slab_ptrs, P, c.top_k, D, c.I_moe, ep.q8a1, ep.ye1, ep.s1);
+                        } else if (send_q8 && use_q8_dec) {
+                            moe_routed(m1, ep.moe1, eff_grp_min, il, N, ep.ridx1, ep.x_rht1, ep.gu1, ep.act1, ep.ye1, ep.s1, m1.d_slab_ptrs, ep.q8x1, ep.q8a1, true);
+                        } else {
+                            moe_routed(m1, ep.moe1, eff_grp_min, il, N, ep.ridx1, ep.x_rht1, ep.gu1, ep.act1, ep.ye1, ep.s1, m1.d_slab_ptrs, nullptr, nullptr, false);
+                        }
+                        gpu::ep_reduce_ye(ep.ye1, ep.rw1, ep.ridx1, ep.split_e, c.n_exp, ep.y_part1, N, c.top_k, D, ep.s1);
+                        if (ep.use_p2p) {
+                            cudaMemcpyPeerAsync(ep.d_y_remote0, ep.dev0, ep.y_part1, ep.dev1, xr_b, ep.s1);
+                            cudaEventRecord(ep.ev_out1, ep.s1);
+                        } else {
+                            cudaMemcpyAsync(ep.h_y_part, ep.y_part1, xr_b, cudaMemcpyDeviceToHost, ep.s1);
+                            cudaEventRecord(ep.ev_out1, ep.s1);
+                            cudaEventSynchronize(ep.ev_out1);
+                        }
+                        cudaSetDevice(ep.dev0);
+                        if (ep.use_p2p) {
+                            cudaStreamWaitEvent(st, ep.ev_out1, 0);
+                        } else {
+                            cudaMemcpyAsync(ep.d_y_remote0, ep.h_y_part, xr_b, cudaMemcpyHostToDevice, st);
+                        }
+                    } else if (use_r2_q8_pf) {
                         gpu::rdna2_grouped_route(I.moe.gw, I.ridx, m_->d_experts, lb, sp, P, st);
                         gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
                         gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
                         gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
-                    } else if (odce8_act_q8 && !use_tc_path && N <= 16 && I.odce8_q8x && I.odce8_q8a) {
-                        gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
+                    } else if (use_q8_dec) {
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
                     } else {
-                        gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, false);
                     }
                 } else {
@@ -1776,7 +2006,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (m_->odce8_rht) {
-            gpu::odce8_moe_merge_rht_inv(I.ye, I.rw, I.sh_y, I.sg, m_->d_rht_signs_2048, I.y, I.raw, I.h, N, c.top_k, D, c.hc, fuse_inject, st);
+            if (ep1_ && !I.batch && !I.seg && !m_->stager) {
+                gpu::odce8_moe_merge_rht_inv(I.ye, I.rw, I.sh_y, I.sg, m_->d_rht_signs_2048, I.y, I.raw, I.h, N, c.top_k, D, c.hc, fuse_inject, st, I.ridx, ep1_->split_e, ep1_->d_y_remote0);
+            } else {
+                gpu::odce8_moe_merge_rht_inv(I.ye, I.rw, I.sh_y, I.sg, m_->d_rht_signs_2048, I.y, I.raw, I.h, N, c.top_k, D, c.hc, fuse_inject, st);
+            }
         } else if (fuse_inject && N >= 1 && N <= 8 && gpu::q4_sublayer_mega_enabled(opt.device)) {
             gpu::Q4MoeHcSublayerParams mp{};
             mp.M = N;

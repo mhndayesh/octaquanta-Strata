@@ -80,7 +80,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             experts[k] = d;
             file_off[k] = en.body_offset;
             total += en.body_bytes;
-            if (has_layer(il)) {
+            if (has_layer(il) && has_expert(eid)) {
                 stage_total += en.body_bytes;
                 ++owned_count;
                 min_code = std::min({min_code, d.gu_code, d.dn_code});
@@ -98,11 +98,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     uint64_t vram_bytes = 0;
     if (budget >= stage_total) {
         for (size_t k = 0; k < n; ++k)
-            if (has_layer(static_cast<int>(k / cfg.n_exp))) expert_in_vram[k] = 1;
+            if (has_layer(static_cast<int>(k / cfg.n_exp)) && has_expert(static_cast<int>(k % cfg.n_exp))) expert_in_vram[k] = 1;
         vram_bytes = stage_total;
     } else {
         for (uint32_t k : order) {
-            if (!has_layer(static_cast<int>(k / cfg.n_exp))) continue;
+            if (!has_layer(static_cast<int>(k / cfg.n_exp)) || !has_expert(static_cast<int>(k % cfg.n_exp))) continue;
             const uint64_t b = experts[k].body_bytes;
             if (vram_bytes + b > budget) break;
             expert_in_vram[k] = 1;
@@ -115,7 +115,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     std::vector<uint32_t> by_file;
     by_file.reserve(static_cast<size_t>(owned_count));
     for (size_t k = 0; k < n; ++k)
-        if (has_layer(static_cast<int>(k / cfg.n_exp))) by_file.push_back(static_cast<uint32_t>(k));
+        if (has_layer(static_cast<int>(k / cfg.n_exp)) && has_expert(static_cast<int>(k % cfg.n_exp))) by_file.push_back(static_cast<uint32_t>(k));
     std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
     std::vector<uint64_t> pos(n, 0);   // offset inside the pool (VRAM or host) the slab goes to
     {
@@ -216,7 +216,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     rdna23_host_slabs.assign(n, nullptr);
     rdna23_vram_slabs.assign(n, nullptr);
     for (size_t k = 0; k < n; ++k) {
-        if (!has_layer(static_cast<int>(k / cfg.n_exp))) continue;
+        if (!has_layer(static_cast<int>(k / cfg.n_exp)) || !has_expert(static_cast<int>(k % cfg.n_exp))) continue;
         slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
         rdna23_host_slabs[k] = expert_in_vram[k] ? nullptr : (h_sec4_ + pos[k]);
         rdna23_vram_slabs[k] = expert_in_vram[k] ? (sec4_ + pos[k]) : nullptr;

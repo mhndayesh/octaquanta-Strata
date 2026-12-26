@@ -1807,7 +1807,8 @@ __global__ void k_odce8_moe_merge_rht_inv_q4(const float* __restrict__ ye, const
                                              const float* __restrict__ sh_y, const float* __restrict__ sg,
                                              const int8_t* __restrict__ signs, float* __restrict__ y_out,
                                              const float* __restrict__ raw, float* __restrict__ h,
-                                             int top_k, int D, int hc) {
+                                             int top_k, int D, int hc,
+                                             const int* __restrict__ ridx, int ep_split, const float* __restrict__ y_remote) {
     extern __shared__ float sh[];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1817,8 +1818,10 @@ __global__ void k_odce8_moe_merge_rht_inv_q4(const float* __restrict__ ye, const
     for (int i = tid; i < D; i += blockDim.x) {
         float sum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
+            if (y_remote && ridx && ridx[static_cast<size_t>(t) * top_k + k] >= ep_split) continue;
             sum = fmaf(rw[static_cast<size_t>(t) * top_k + k], ye[(static_cast<size_t>(t) * top_k + k) * D + i], sum);
         }
+        if (y_remote) sum += y_remote[static_cast<size_t>(t) * D + i];
         sh[i] = odce8_warp_fwht32(sum, lane);
     }
     __syncthreads();
@@ -1852,11 +1855,33 @@ __global__ void k_odce8_moe_merge_rht_inv_q4(const float* __restrict__ ye, const
     }
 }
 
+__global__ void k_ep_reduce_ye(const float* __restrict__ ye, const float* __restrict__ rw, const int* __restrict__ ridx,
+                               int exp_start, int exp_end, float* __restrict__ y_part, int top_k, int D) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int e = ridx[static_cast<size_t>(t) * top_k + k];
+        if (e >= exp_start && e < exp_end) {
+            sum = fmaf(rw[static_cast<size_t>(t) * top_k + k], ye[(static_cast<size_t>(t) * top_k + k) * D + i], sum);
+        }
+    }
+    y_part[static_cast<size_t>(t) * D + i] = sum;
+}
+
 void odce8_moe_merge_rht_inv(const float* ye, const float* rw, const float* sh_y, const float* sg, const int8_t* signs,
-                             float* y_out, const float* raw, float* h, int N, int top_k, int D, int hc, bool fuse_inject, cudaStream_t s) {
+                             float* y_out, const float* raw, float* h, int N, int top_k, int D, int hc, bool fuse_inject, cudaStream_t s,
+                             const int* ridx, int ep_split, const float* y_remote) {
     const size_t smem = static_cast<size_t>(D) * sizeof(float);
-    if (fuse_inject) k_odce8_moe_merge_rht_inv_q4<true><<<N, 256, smem, s>>>(ye, rw, sh_y, sg, signs, y_out, raw, h, top_k, D, hc);
-    else k_odce8_moe_merge_rht_inv_q4<false><<<N, 256, smem, s>>>(ye, rw, sh_y, sg, signs, y_out, raw, h, top_k, D, hc);
+    if (fuse_inject) k_odce8_moe_merge_rht_inv_q4<true><<<N, 256, smem, s>>>(ye, rw, sh_y, sg, signs, y_out, raw, h, top_k, D, hc, ridx, ep_split, y_remote);
+    else k_odce8_moe_merge_rht_inv_q4<false><<<N, 256, smem, s>>>(ye, rw, sh_y, sg, signs, y_out, raw, h, top_k, D, hc, ridx, ep_split, y_remote);
+}
+
+void ep_reduce_ye(const float* ye, const float* rw, const int* ridx, int exp_start, int exp_end,
+                  float* y_part, int N, int top_k, int D, cudaStream_t s) {
+    const dim3 grid((D + 255) / 256, N);
+    k_ep_reduce_ye<<<grid, 256, 0, s>>>(ye, rw, ridx, exp_start, exp_end, y_part, top_k, D);
 }
 
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {

@@ -119,6 +119,9 @@ struct LoadOptions {
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
     int layer_start = 0;             // whole-layer pipeline split: first owned layer (inclusive)
     int layer_end = -1;              // whole-layer pipeline split: last owned layer (exclusive; -1 = cfg.n_layers)
+    int exp_start = 0;               // expert-parallel (EP) split: first owned expert (inclusive)
+    int exp_end = -1;                // expert-parallel (EP) split: last owned expert (exclusive; -1 = cfg.n_exp)
+    bool experts_only = false;       // EP peer model: skip trunk arena, upload only odce8.rht_signs.512
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -188,7 +191,10 @@ public:
     Q4Cfg cfg;
     int layer_start = 0;
     int layer_end = 0;
+    int exp_start = 0;
+    int exp_end = -1;
     bool has_layer(int il) const { return il >= layer_start && il < layer_end; }
+    bool has_expert(int eid) const { return eid >= exp_start && (exp_end < 0 || eid < exp_end); }
     int device() const { return device_; }
     std::vector<Layer> layers;
     DevMat embed, head;              // S8_K [V, D]

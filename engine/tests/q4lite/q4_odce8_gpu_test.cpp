@@ -1163,6 +1163,60 @@ static bool test_rdna2_q8_tiled_parity(int code, const char* name) {
     return ok_gu && ok_dn;
 }
 
+static bool test_ep_split_merge_parity() {
+    const int N = 4, top_k = 8, D = 2048, hc = 4, split_e = 128;
+    std::vector<float> h_ye(static_cast<size_t>(N) * top_k * D), h_rw(N * top_k), h_sh(N * D), h_sg(N), h_raw(N * hc), h_h(static_cast<size_t>(N) * hc * D);
+    std::vector<int> h_ridx(N * top_k);
+    std::vector<int8_t> h_s(D);
+    for (auto& v : h_ye) v = randf(0.5f);
+    for (auto& v : h_rw) v = 0.05f + std::fabs(randf(0.2f));
+    for (auto& v : h_sh) v = randf(0.3f);
+    for (auto& v : h_sg) v = randf(0.5f);
+    for (auto& v : h_raw) v = randf(0.5f);
+    for (auto& v : h_h) v = randf(0.2f);
+    for (auto& v : h_ridx) v = static_cast<int>(xorshift32() & 255u);
+    for (auto& s : h_s) s = (xorshift32() & 1u) ? 1 : -1;
+
+    float *d_ye = nullptr, *d_rw = nullptr, *d_sh = nullptr, *d_sg = nullptr, *d_raw = nullptr;
+    float *d_y_ref = nullptr, *d_y_ep = nullptr, *d_y_part = nullptr;
+    int* d_ridx = nullptr;
+    int8_t* d_s = nullptr;
+    check_cu(cudaMalloc(&d_ye, h_ye.size() * 4), "ep ye");
+    check_cu(cudaMalloc(&d_rw, h_rw.size() * 4), "ep rw");
+    check_cu(cudaMalloc(&d_sh, h_sh.size() * 4), "ep sh");
+    check_cu(cudaMalloc(&d_sg, h_sg.size() * 4), "ep sg");
+    check_cu(cudaMalloc(&d_raw, h_raw.size() * 4), "ep raw");
+    check_cu(cudaMalloc(&d_y_ref, static_cast<size_t>(N) * D * 4), "ep yref");
+    check_cu(cudaMalloc(&d_y_ep, static_cast<size_t>(N) * D * 4), "ep yep");
+    check_cu(cudaMalloc(&d_y_part, static_cast<size_t>(N) * D * 4), "ep ypart");
+    check_cu(cudaMalloc(&d_ridx, h_ridx.size() * 4), "ep ridx");
+    check_cu(cudaMalloc(&d_s, D), "ep s");
+
+    check_cu(cudaMemcpy(d_ye, h_ye.data(), h_ye.size() * 4, cudaMemcpyHostToDevice), "ep H2D ye");
+    check_cu(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * 4, cudaMemcpyHostToDevice), "ep H2D rw");
+    check_cu(cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * 4, cudaMemcpyHostToDevice), "ep H2D sh");
+    check_cu(cudaMemcpy(d_sg, h_sg.data(), h_sg.size() * 4, cudaMemcpyHostToDevice), "ep H2D sg");
+    check_cu(cudaMemcpy(d_raw, h_raw.data(), h_raw.size() * 4, cudaMemcpyHostToDevice), "ep H2D raw");
+    check_cu(cudaMemcpy(d_ridx, h_ridx.data(), h_ridx.size() * 4, cudaMemcpyHostToDevice), "ep H2D ridx");
+    check_cu(cudaMemcpy(d_s, h_s.data(), D, cudaMemcpyHostToDevice), "ep H2D s");
+
+    odce8_moe_merge_rht_inv(d_ye, d_rw, d_sh, d_sg, d_s, d_y_ref, d_raw, nullptr, N, top_k, D, hc, false, 0);
+    ep_reduce_ye(d_ye, d_rw, d_ridx, split_e, 256, d_y_part, N, top_k, D, 0);
+    odce8_moe_merge_rht_inv(d_ye, d_rw, d_sh, d_sg, d_s, d_y_ep, d_raw, nullptr, N, top_k, D, hc, false, 0, d_ridx, split_e, d_y_part);
+    if (!check_cu(cudaDeviceSynchronize(), "ep sync")) return false;
+
+    std::vector<float> y_ref(static_cast<size_t>(N) * D), y_ep(static_cast<size_t>(N) * D);
+    check_cu(cudaMemcpy(y_ref.data(), d_y_ref, y_ref.size() * 4, cudaMemcpyDeviceToHost), "ep D2H ref");
+    check_cu(cudaMemcpy(y_ep.data(), d_y_ep, y_ep.size() * 4, cudaMemcpyDeviceToHost), "ep D2H ep");
+    float max_d = 0.0f;
+    for (size_t i = 0; i < y_ref.size(); ++i) max_d = std::fmax(max_d, std::fabs(y_ref[i] - y_ep[i]));
+    std::printf("[Test N ep_split_merge] max_abs_diff = %.6e\n", max_d);
+
+    cudaFree(d_ye); cudaFree(d_rw); cudaFree(d_sh); cudaFree(d_sg); cudaFree(d_raw);
+    cudaFree(d_y_ref); cudaFree(d_y_ep); cudaFree(d_y_part); cudaFree(d_ridx); cudaFree(d_s);
+    return max_d < 1e-5f;
+}
+
 }  // namespace
 
 int main() {
@@ -1193,6 +1247,7 @@ int main() {
     ok = ok && test_rdna2_q8_tiled_parity(11, "E8P12");
     ok = ok && test_rdna2_q8_tiled_parity(12, "QTIP-2.5");
     ok = ok && test_rdna2_q8_tiled_parity(13, "QTIP-3.0");
+    ok = ok && test_ep_split_merge_parity();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     if (ok) ok = bench_tier2_moe_speed();
     return ok ? 0 : 1;

@@ -433,9 +433,32 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     layer_start = std::max(0, std::min(opt.layer_start, cfg.n_layers));
     layer_end = (opt.layer_end > 0 && opt.layer_end <= cfg.n_layers) ? opt.layer_end : cfg.n_layers;
     if (layer_end <= layer_start) { err = "invalid layer range [" + std::to_string(layer_start) + ", " + std::to_string(layer_end) + ")"; return false; }
+    exp_start = std::max(0, std::min(opt.exp_start, cfg.n_exp));
+    exp_end = (opt.exp_end > 0 && opt.exp_end <= cfg.n_exp) ? opt.exp_end : cfg.n_exp;
+    if (exp_end <= exp_start) { err = "invalid expert range [" + std::to_string(exp_start) + ", " + std::to_string(exp_end) + ")"; return false; }
     odce8_rht = f.man().odce8_rht;
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
+    if (opt.experts_only) {
+        if (odce8_rht) {
+            const TensorInfo* s512 = f.man().find("odce8.rht_signs.512");
+            if (!s512 || s512->bytes != 512) {
+                err = "experts_only odce8_rht requires odce8.rht_signs.512 (512 B)";
+                return false;
+            }
+            std::vector<uint8_t> raw512(512);
+            if (!f.read_tensor(*s512, 1, raw512.data(), err)) return false;
+            cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), 512);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (ep signs 512)"); return false; }
+            arena_size_ = 512;
+            e = cudaMemcpy(arena_, raw512.data(), 512, cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy (ep signs 512)"); return false; }
+            d_rht_signs_512 = reinterpret_cast<const int8_t*>(arena_);
+            trunk_bytes = 512;
+        }
+        load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     LoaderImpl L(*this, f, opt, err);
     {
         const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
