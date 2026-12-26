@@ -118,6 +118,13 @@ node_modules/
 # DGX Spark build outputs and local venv (docs/DGX_SPARK_LINUX.md)
 /terminal/out-spark/
 /out-spark/
+
+# OctaQuanta weights & compiled kernel caches
+*.strata
+*.gguf
+*.hsaco
+*.ptx
+*.safetensors
 /terminal/build-spark/
 /build-spark/
 /terminal/build-vision-spark/

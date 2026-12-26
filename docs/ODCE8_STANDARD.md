@@ -49,7 +49,7 @@ All Tier 2 (`v4`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `173.0 t/s` / `3,723.8 t/s`) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `212.5 t/s` peak / `173.8 t/s` avg16 / `2,662 t/s` prefill) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
 | **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
 | **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
@@ -128,19 +128,18 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ---
 
-## 5. Verified Benchmark Reference (Dual 16 GB AMD RX 9070 XT)
+## 5. Verified Benchmark Reference (1× 16 GB AMD RX 9070 XT, Auto-Enabled Defaults)
 
-| Model & Setup | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL *(vs FP8 `7.2061` / Q4 `7.1628`)* | **Prefill** *(`pp512`)* | **Decode** *(`tg128`)* | **Avg 16-Prompt** | Hot-Cache Hit Rate |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) 32k`) | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 t/s** | **173.0 t/s** | `0` *(all in VRAM)* |
-| **`v4_e8p12`** (`11.86 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | `14.28%` | `7.7112` (`+0.51`) | **3,619.7 t/s** | **105.5 t/s** | **109.2 t/s** | `0` *(all in VRAM)* |
-| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) full`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 t/s** | **170.7 t/s** | `0` *(all in VRAM)* |
-| **`v4_mix_e8p12_qtip30`** (`13.71 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `plain s6`) | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,407.7 t/s** | **104.5 t/s** | **108.0 t/s** | `0` *(all in VRAM)* |
-| **`v4_qtip25`** (`13.88 GB`, 1 GPU, `10,240/0`, `ODCE8_ACT_Q8=1`, `tiered=32768`, `MTP(2) full`, S-005) | **16/16** (`0`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,411.7 t/s** | **145.0 t/s** | **158.6 t/s** | `0` *(all in VRAM)* |
-| **`v4_qtip30`** (`15.89 GB`, 1 GPU, `9,525/715` spill, `plain s6`) | `15/16` (`0`) | **7.11%** | **`7.2318`** (`+0.03`) | `271.3 t/s` | `60.0 t/s` | `61.5 t/s` | `715` host spill |
-| **`v3c_mixed_2b3b`** (`OQ2_3_Compact`), 1 GPU + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `8.0946` (`+0.89`) | **1,824.09 t/s** | **121.44 t/s** | **128.17 t/s** | `359` exp (`14.30%`) |
-| **`v2_int8`** (`OQ3_HQ`), 2 GPUs `sp24 eh0` + `hot5` + `MTP(2) Q4-MALL` | **16/16** (`0`) | — | `7.5018` (`+0.30`) | **1,759.52 t/s** | **105.29 t/s** | **109.01 t/s** | `2,143+1,812` exp |
-| **`v2_int8`** (`OQ3_HQ`), 1 GPU `gdn_s4` (`10,240/0` VRAM) | **16/16** (`0`) | — | `7.5018` (`+0.30`) | **1,801.24 t/s** | **84.85 t/s** | **86.59 t/s** | `0` *(all in VRAM)* |
+![Qwen4-35B-A3B Quality vs Size](../assets/benchmarks/bench_quality_vs_size.png)
+
+![Strata-odce8 Speed Benchmarks](../assets/benchmarks/bench_strata_speed.png)
+
+Fresh live re-benchmark (`qwen4_v4_live_rebench_strata.json`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`):
+- **`qwen4_v4_e8p12`** (`11.86 GB`, `10,240/0`): `16/16`, plain `pp512=2,662.0`, `tg128=108.25`, `avg16=106.99 t/s` | `MTP(2)` `tg128=212.45`, **`avg16=173.75 t/s`**.
+- **`qwen4_v4_mix_e8p12_qtip30`** (`13.71 GB`, `10,240/0`): `15/16`, plain `pp512=2,449.9`, `tg128=103.99`, `avg16=103.62 t/s` | `MTP(2)` `tg128=197.61`, **`avg16=167.45 t/s`**.
+- **`qwen4_v4_qtip25`** (`13.88 GB`, `10,240/0`): `16/16`, plain `pp512=2,368.2`, `tg128=100.50`, `avg16=99.64 t/s` | `MTP(2)` `tg128=186.15`, **`avg16=153.27 t/s`**.
+- **`qwen4_v4_qtip30`** (`15.89 GB`): `15/16`, plain **`10,240/0`** `pp512=2,325.1`, `tg128=96.71`, `avg16=82.88 t/s` | `MTP(2)` (`10,140/100`) `pp512=623.8`, `tg128=133.89`, `avg16=130.18 t/s`.
+- Legacy Tier 1 `v3c_mixed_2b3b` (`13.36 GB`, `10,240/0`): `16/16`, plain `pp512=1,493.5`, `tg128=91.45`, `avg16=89.38 t/s` | `MTP(2)` `tg128=162.76`, `avg16=131.16 t/s`.
 
 ---
 

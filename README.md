@@ -11,28 +11,20 @@ Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce
 
 ---
 
-## Model Card — `Qwen4-35B-A3B` OctaQuanta Strata
+## Model Card — `Qwen4-35B-A3B` OctaQuanta Tier 2 (`v4`) Strata
 
 **Hugging Face Repo:** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) · **Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0)
 
-Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.gguf`** lookup table (and optionally **`Qwen4-35B-A3B-MTP.strata`** for speculative decoding).
+Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.gguf`** lookup table (and **`Qwen4-35B-A3B-MTP.strata`** for speculative `MTP(2)` decoding).
 
-| File | Variant | Role / Hardware Fit | Size (`GB` / `GiB`) |
-| --- | --- | --- | ---: |
-| `Qwen4-35B-A3B-OQ2_3_Compact.strata` | `OQ2_3_Compact` | Mixed 2-bit/3-bit experts — fits **1× 16 GB GPU** natively | `13.36 GB` / `12.44 GiB` |
-| `Qwen4-35B-A3B-OQ3_HQ.strata` | `OQ3_HQ` | Full 3-bit experts — best perplexity (2× 16 GB GPUs or 1× via `gdn_s4`) | `15.89 GB` / `14.80 GiB` |
-| `Qwen4-35B-A3B-OQ3_Balanced.strata` | `OQ3_Balanced` | Full 3-bit experts — balanced dense/dict calibration | `15.89 GB` / `14.80 GiB` |
-| `Qwen4-35B-A3B-OQ3_UltraSmall.strata` | `OQ3_UltraSmall` | Full 3-bit experts — compact dict calibration | `15.89 GB` / `14.80 GiB` |
-| `Qwen4-35B-A3B-OQ3_Light.strata` | `OQ3_Light` | Full 3-bit experts — lightweight dict calibration | `15.89 GB` / `14.80 GiB` |
-| `Qwen4-35B-A3B-MTP.strata` | Shared | Native Qwen4 Multi-Token Prediction draft head | `0.53 GB` / `505.8 MiB` |
-| `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) | `11.52 GB` / `10.73 GiB` |
-
-*Why are all four `OQ3_*` `.strata` files `15.89 GB`?* They share the exact same 3-bit MoE expert layout and external `Qwen4-35B-A3B-PLE-Q4_0.gguf` table, differing only in dense trunk / dictionary quantization quality. See [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) for full WikiText-2 PPL and GSM8K (`50q`) quality comparisons.
-
-**Which Variant to Pick**
-- **`OQ2_3_Compact`** — fastest on a single 16 GB GPU (`128.2 t/s` avg / `153.1 t/s` peak with `MTP(2) Q4-MALL`).
-- **`OQ3_HQ`** — highest quality: run on **2× 16 GB GPUs** (`109.0 t/s` avg with `MTP(2) Q4-MALL`, `16/16` bit-identical) or **1× 16 GB GPU** using `STRATA_Q4_TRUNK_COMPACT=gdn_s4` (`86.6 t/s` avg).
-- **`OQ3_Balanced` / `OQ3_UltraSmall`** — strong balanced 3-bit alternatives with the same `.strata` runtime footprint.
+| File | Codec | Size | Best For |
+| --- | --- | ---: | --- |
+| `qwen4_v4_e8p12.strata` | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (`173.8 t/s` avg16 MTP, `212.5 t/s` peak) |
+| `qwen4_v4_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Best 1× 16 GB all-rounder (`167.5 t/s` avg16 MTP, `7.75%` `w_rel`) |
+| `qwen4_v4_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.340`, `153.3 t/s` avg16 MTP) |
+| `qwen4_v4_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.232` PPL, **`+0.36%`** vs FP8; fits 1× 16 GB plain) |
+| `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
+| `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
 
 ---
 
@@ -42,7 +34,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–L `PASS`, `codes 9..13`, up to `173.0 t/s` / `3,723.8 t/s`) |
+| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–L `PASS`, `codes 9..13`, up to `212.5 t/s` peak / `173.8 t/s` avg16 / `2,662 t/s` prefill) |
 | **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9..13` wired) |
 | **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act`) |
 | **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*`) |
@@ -50,29 +42,13 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ---
 
-## Verified Speeds (Dual 16 GB RX 9070 XT, Windows ROCm)
+## Visual Benchmarks (1× 16 GB RX 9070 XT vs. Official BF16 & FP8)
 
-- **Prefill** = reading your prompt (`pp512`, tok/s) · **Decode** = typing the answer (`tg128` / `avg16`, tok/s)
-- All runs pass **16/16 (0 loops)** with bit-exact 5-bit hot-expert VRAM caching (`STRATA_ODCE8_HOT_BITS=5` default).
+Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`). All 4 Tier 2 (`v4`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** in plain mode.
 
-| Variant | GPUs | Mode | Prefill (`pp512`) | Decode (`tg128` / `avg16`) |
-| --- | ---: | --- | ---: | ---: |
-| **`OQ2_3_Compact`** (`v3c_mixed_2b3b`) | **1** | `hot5` + `MTP(2) Q4-MALL` | **1,824 t/s** | **121.4 / 128.2 t/s** *(153.1 peak)* |
-| **`OQ2_3_Compact`** (`v3c_mixed_2b3b`) | **1** | `hot5` plain | **1,833 t/s** | **87.4 t/s** |
-| **`OQ3_HQ`** (`v2_int8`) | **2** (`split=24`) | `hot5` + `MTP(2) Q4-MALL` | **1,760 t/s** | **105.3 / 109.0 t/s** *(116.4 peak, 16/16 bit-identical `3,133/3,133` tokens)* |
-| **`OQ3_HQ`** (`v2_int8`) | **2** (`split=24`) | `hot5` plain | **1,783 t/s** | **76.5 / 76.5 t/s** |
-| **`OQ3_HQ`** (`v2_int8`) | **1** | `STRATA_Q4_TRUNK_COMPACT=gdn_s4` (`10,240/0` VRAM) | **1,801 t/s** | **84.9 / 86.6 t/s** |
+![Qwen4-35B-A3B Quality vs Size](assets/benchmarks/bench_quality_vs_size.png)
 
-### Tier 2 (`v4`) Benchmarks & WT2 PPL *(Local Checkpoints — Not Yet Uploaded to HF)*
-
-Measured on **1× RX 9070 XT (`gfx1201`)** with `STRATA_ODCE8_ACT_Q8=1 STRATA_Q4_TIERED_HEAD=32768` (`S-004`/`S-005`, Q8 activations for `N <= 16` routed MoE decode). WT2 PPL is from the exact 60 × 512 test split (`n=15,360` scored tokens) vs official `Qwen4-35B-A3B-FP8` (`7.2061`) and Unsloth `UD-Q4_K_M` (`7.1628`):
-
-| Local Variant | Size | 16-Prompt *(loops)* | `40L w_rel` | WT2 PPL (`Δ` vs FP8) | Prefill (`pp512`) | Decode (`tg128` / `avg16`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`qwen4_v4_e8p12`** (`code 11`, `MTP(2) 32k`) | **`11.86 GB`** | **16/16** (`0`) | `14.28%` | `7.7112` (`+0.51`) | **3,723.8 t/s** | **158.6 / 173.0 t/s** |
-| **`qwen4_v4_mix_e8p12_qtip30`** (`MTP(2) full`) | `13.71 GB` | **16/16** (`1`) | **7.75%** | `7.4689` (`+0.26`) | **3,466.5 t/s** | **160.0 / 170.7 t/s** |
-| **`qwen4_v4_qtip25`** (`code 12`, `MTP(2) full`, S-005) | `13.88 GB` | **16/16** (`0`) | `10.03%` | **`7.3402`** (`+0.13`) | **3,411.7 t/s** | **145.0 / 158.6 t/s** |
-| **`qwen4_v4_qtip30`** (`code 13`, `plain s6`, `715` spill) | `15.89 GB` | `15/16` (`0`) | **7.11%** | **`7.2318`** (`+0.03`) | `271.3 t/s` | `60.0 / 61.5 t/s` |
+![Strata-odce8 Speed Benchmarks](assets/benchmarks/bench_strata_speed.png)
 
 ---
 
@@ -82,7 +58,7 @@ Measured on **1× RX 9070 XT (`gfx1201`)** with `STRATA_ODCE8_ACT_Q8=1 STRATA_Q4
 
 ```bash
 hf download mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata \
-  --include "Qwen4-35B-A3B-OQ2_3_Compact.strata" \
+  --include "qwen4_v4_mix_e8p12_qtip30.strata" \
   --include "Qwen4-35B-A3B-PLE-Q4_0.gguf" \
   --include "Qwen4-35B-A3B-MTP.strata" \
   --local-dir ./Qwen4-35B-A3B-OctaQuanta-Strata
@@ -111,16 +87,16 @@ cmake --build build-q4lite-sycl --target strata-q4-lite -j
 ### 3. Run
 
 ```bash
-# 1-GPU (OQ2_3_Compact + MTP(2) Q4-MALL — S-004/S-005/ACT_Q8/hot5 auto-enabled on ODCE8!)
+# 1-GPU (qwen4_v4_mix_e8p12_qtip30 + MTP(2) Q4-MALL — S-004/S-005/ACT_Q8/hot5 auto-enabled on ODCE8!)
 ./strata-q4-lite \
-  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-OQ2_3_Compact.strata \
+  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v4_mix_e8p12_qtip30.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
   --spec 2 --pack-s8 --ple-io mmap --serve
 
-# 2-GPU Pipeline (OQ3_HQ + MTP(2) Q4-MALL)
+# 2-GPU Pipeline (qwen4_v4_qtip30 + MTP(2) Q4-MALL)
 ./strata-q4-lite \
-  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-OQ3_HQ.strata \
+  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v4_qtip30.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
   --spec 2 --device 0 --gpu2 1 --split-layer 24 --embed-host off \
