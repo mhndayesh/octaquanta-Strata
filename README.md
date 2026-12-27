@@ -52,7 +52,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ## Visual Benchmarks (1× 16 GB RX 9070 XT vs. Official BF16 & FP8)
 
-Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, plus **`T-023`** `QTIP-2.5` 16 KiB pair-LUT `245 GB/s` decode & 256 B LDS prefill). All 4 `2–3 bit` Tier 2 (`v5`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** (`QTIP-3.0`: `pp512` **`2,670 t/s`**, `84.8` plain / `109.7` MTP2); **`qwen4_v5_ultra` (`19.92 GB`)** fits `10,240 / 10,240` on 2× 16 GB (`--gpu2 1`, **`102.7 t/s` MTP**).
+Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, plus **`T-023`** `QTIP-2.5` 16 KiB pair-LUT `245 GB/s` decode & 256 B LDS prefill). All 4 `2–3 bit` Tier 2 (`v5`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** (`QTIP-3.0`: `pp512` **`2,728 t/s`**, `93.5` plain / `114.1` MTP2); **`qwen4_v5_ultra` (`19.92 GB`)** fits `10,240 / 10,240` on 2× 16 GB (`--gpu2 1 --spec 3`, **`184.7 t/s`**, 32/32 exact greedy match!).
 
 ![Qwen4-35B-A3B Quality vs Size](assets/benchmarks/bench_quality_vs_size.png)
 
