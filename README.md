@@ -26,11 +26,13 @@ Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.ggu
 
 | File | Codec | Size | Best For |
 | --- | --- | ---: | --- |
-| `qwen4_v5_e8p12.strata` | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (`160.6 t/s` avg16 MTP, `3,177 t/s` `pp512`, `7.489` PPL) |
-| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Best 1× 16 GB all-rounder (`148.9 t/s` avg16 MTP, `7.331` PPL) |
-| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.299`, `+1.29%` vs FP8, `145.0 t/s` avg16 MTP) |
-| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.237` PPL, `+0.43%` vs FP8; `115.0 t/s` MTP 2× GPU) |
-| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Beats Official FP8 (`7.183` PPL, `-0.32%` vs FP8; `102.7 t/s` MTP 2× GPU)** |
+| **`qwen4_v5_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (**`191.9 t/s`** MTP, `2,970 t/s` `pp512`, `7.477` PPL) |
+| **`qwen4_v5_fast_mix.strata`** | `E8P12 + S4_K` *(promoted)* | `13.71 GB` | Fastest 1× 16 GB plain/prefill (**`106.1 t/s` / `3,021 pp512`**, `177.7` MTP, `7.374` PPL) |
+| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Balanced 1× 16 GB all-rounder (`137.8 t/s` MTP, `7.330` PPL) |
+| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.284`, `134.8 t/s` MTP) |
+| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.214` PPL, `+0.12%` vs FP8; `93.4 t/s` MTP 2× GPU) |
+| **`qwen4_v5_ultra_lite.strata`** | `QTIP-3.0 + S4_K` *(promoted)* | `17.47 GB` | **Beats FP8 (`7.199` PPL, `-0.11%` vs FP8; `116.9 t/s` `--spec 3` 2× GPU)** |
+| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.166` PPL, `-0.56%` vs FP8; `190.7 t/s` `--spec 3` 2× GPU)** |
 | `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
 | `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
 
