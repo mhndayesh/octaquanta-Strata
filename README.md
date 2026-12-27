@@ -8,9 +8,9 @@
 > **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` tensor layouts, runtime flags, and benchmarks may evolve.
 
 > [!NOTE]
-> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:**
-> Full build & kernel support is included for **AMD RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT) and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.strata` model files** (`10.5 KiB` LDS `sdot4` tiled prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, bit-exact Test M parity).
-> **Limitation:** **No real RDNA2 or RDNA3 hardware benchmarks have been measured yet** — all published live speed numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. RDNA2/RDNA3 paths were verified via 9-arch fatbin compilation, ISA inspection, and forced-kernel execution on RDNA4. Community RDNA2/RDNA3 benchmark reports are welcome.
+> **AMD CDNA, RDNA1, RDNA2 & RDNA3/3.5 Support (`T-021`/`T-022`) — No Real Non-RDNA4 Benchmarks Yet:**
+> Full build & kernel support is included for **AMD CDNA** (`gfx906`, `gfx90a`, `gfx942`), **RDNA1** (`gfx1010`), **RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT), and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.strata` model files** (`10.5 KiB` LDS `sdot4` tiled prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, bit-exact Test M parity).
+> **Limitation:** **No real RDNA1/2/3 or CDNA hardware benchmarks have been measured yet** — all published live speed numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. Other arches were verified via cross-compilation, ISA inspection, and forced-kernel execution on RDNA4. Community benchmark reports are welcome.
 
 Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`) — with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
 
@@ -29,7 +29,8 @@ Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.ggu
 | `qwen4_v5_e8p12.strata` | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (`160.6 t/s` avg16 MTP, `3,177 t/s` `pp512`, `7.489` PPL) |
 | `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Best 1× 16 GB all-rounder (`148.9 t/s` avg16 MTP, `7.331` PPL) |
 | `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.299`, `+1.29%` vs FP8, `145.0 t/s` avg16 MTP) |
-| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.237` PPL, **`+0.43%`** vs FP8; `16/16 (0 loops)` on 1× 16 GB) |
+| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.237` PPL, `+0.43%` vs FP8; `115.0 t/s` MTP 2× GPU) |
+| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Beats Official FP8 (`7.183` PPL, `-0.32%` vs FP8; `102.7 t/s` MTP 2× GPU)** |
 | `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
 | `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
 
@@ -41,7 +42,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx1030`, `gfx1100`, `gfx1151`, `gfx1201` (RX 9070 XT) | **Live-verified** (Tests A–L `PASS`, `codes 9..13`, `16/16 (0 loops)` on all 4 `v5` variants, up to `160.6 t/s` avg16 / `3,177 t/s` prefill) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–N `PASS`, `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to `160.6 t/s` avg16 / `3,177 t/s` prefill) |
 | **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9..13` wired) |
 | **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act`) |
 | **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*`) |
@@ -51,7 +52,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ## Visual Benchmarks (1× 16 GB RX 9070 XT vs. Official BF16 & FP8)
 
-Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`). All 4 Tier 2 (`v4`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** in plain mode.
+Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`). All 4 `2–3 bit` Tier 2 (`v5`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** (`16/16, 0 loops`); **`qwen4_v5_ultra` (`19.92 GB`)** fits `10,240 / 10,240` on 2× 16 GB (`--gpu2 1`, **`102.7 t/s` MTP**).
 
 ![Qwen4-35B-A3B Quality vs Size](assets/benchmarks/bench_quality_vs_size.png)
 
@@ -101,13 +102,20 @@ cmake --build build-q4lite-sycl --target strata-q4-lite -j
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
   --spec 2 --pack-s8 --ple-io mmap --serve
 
-# 2-GPU Pipeline (qwen4_v5_qtip30 + MTP(2) Q4-MALL)
+# 2-GPU Pipeline (qwen4_v5_ultra 19.92 GB / qwen4_v5_qtip30 + MTP(2) Q4-MALL — best on Windows ROCm WDDM)
 ./strata-q4-lite \
-  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v5_qtip30.strata \
+  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v5_ultra.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
   --mtp ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-MTP.strata \
   --spec 2 --device 0 --gpu2 1 --split-layer 24 --embed-host off \
   --pack-s8 --ple-io mmap --serve
+
+# 2-GPU Expert-Parallel MoE (--ep-gpu2 1: direct P2P on Linux ROCm/CUDA & Windows NVIDIA CUDA;
+# on Windows ROCm WDDM without P2P, prefer --gpu2 1 above for 3-5x faster decode)
+./strata-q4-lite \
+  --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v5_ultra.strata \
+  --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
+  --device 0 --ep-gpu2 1 --ple-io mmap --serve
 ```
 
 *Tip:* Add `STRATA_ODCE8_HOT_STATS=1` to print per-GPU 5-bit hot-expert VRAM cache hit rates on exit. `S-004` (`STRATA_Q4_TIERED_HEAD=32768`), `S-005` (`STRATA_Q4_MTP_HEAD_Q4=1` / `STRATA_Q4_MTP_BITS=4`), `STRATA_ODCE8_ACT_Q8=1` (`N <= 16` routed MoE decode), and HIP single-stream decode now auto-enable on ODCE8 models (override any with `=0`). For a copy-paste AI agent setup prompt, see **[`AGENT_SETUP.md`](AGENT_SETUP.md)**.

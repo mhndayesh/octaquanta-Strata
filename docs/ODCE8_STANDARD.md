@@ -1,7 +1,7 @@
 # OctaQuanta (`ODCE8`) — Cross-Vendor Strata Standard
 
 > [!NOTE]
-> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:** Full codepath and 9-arch build support covers RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.strata` files. **Limitation:** no real RDNA2 or RDNA3 hardware benchmarks have been measured yet — all published speed numbers were measured on **RX 9070 XT (`gfx1201`)**.
+> **AMD CDNA, RDNA1, RDNA2 & RDNA3/3.5 Support (`T-021`/`T-022`) — No Real Non-RDNA4 Benchmarks Yet:** Full codepath and multi-arch build support covers CDNA (`gfx906`/`gfx90a`/`gfx942`), RDNA1 (`gfx1010`), RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.strata` files. **Limitation:** no real non-RDNA4 hardware benchmarks have been measured yet — all published speed numbers were measured on **RX 9070 XT (`gfx1201`)**.
 
 Canonical specification, backend support matrix, build instructions, runtime flags, and verification status for **`ODCE8`** (2-bit/3-bit E8 Voronoi lattice quantization + Kronecker RHT) across all 4 Strata GPU backends (**NVIDIA CUDA**, **AMD ROCm/HIP**, **Intel Arc SYCL**, **Apple Silicon Metal**) and **CPU offload** (**x86-64 AVX2 / AVX-512**, **ARM64 NEON / scalar**).
 
@@ -9,18 +9,18 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 
 ## 1. Binary & Math Specification (`.strata v1.1`)
 
-| Field | `ODCE8_3B` (code **`9`**) | `ODCE8_2B` (code **`10`**) | `E8P12` (code **`11`**) | `QTIP-2.5` (code **`12`**) | `QTIP-3.0` (code **`13`**) |
-|---|---:|---:|---:|---:|---:|
-| Lattice / Codec | Nested `E8 / 8E8` | Nested `E8 / 4E8` | QuIP# `E8P12` (65,536 unique pts) | QTIP TCQ `K=5` (2.5 bpw) | QTIP TCQ `K=6` (3.0 bpw) |
-| Effective bits/weight | `3.03125 bpw` (`3.1875` w/ hdr) | `2.03125 bpw` (`2.1875` w/ hdr) | `2.0 bpw` (`2.1875` w/ hdr) | `2.5 bpw` (`2.6875` w/ hdr) | `3.0 bpw` (`3.1875` w/ hdr) |
-| Superblock size (256 w) | **`102 B`** (`6 B` + `32 × 3 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`86 B`** (`6 B` + `80 B`) | **`102 B`** (`6 B` + `96 B`) |
-| Header layout | `fp16 D` + `4 × u8 u[0..3]` (per 64 w) | Same | Same | Same | Same |
-| Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same | Same | Same | Same |
-| Decode LUT | None (exact ALU) | Optional 512 KiB | **2 KiB LDS** (bit-31 parity) | **256 B `__constant__`** | **256 B `__constant__`** |
-| `code_signed(code)` | `true` | `true` | `true` | `true` | `true` |
-| `S_xd` scaling | **None** | **None** | **None** | **None** | **None** |
-| GGUF GGML Type ID | `44` (`QK=512, 194 B`) | `45` (`QK=512, 130 B`) | **`47`** (`QK=256, 70 B`) | **`48`** (`QK=256, 86 B`) | **`49`** (`QK=256, 102 B`) |
-| Required manifest tensors | `odce8.rht_signs.2048`, `.512` | Same | Same | Same | Same |
+| Field | `ODCE8_3B` (code **`9`**) | `ODCE8_2B` (code **`10`**) | `E8P12` (code **`11`**) | `QTIP-2.5` (code **`12`**) | `QTIP-3.0` (code **`13`**) | `S4_K` (code **`4`**) |
+|---|---:|---:|---:|---:|---:|---:|
+| Lattice / Codec | Nested `E8 / 8E8` | Nested `E8 / 4E8` | QuIP# `E8P12` (65,536 unique pts) | QTIP TCQ `K=5` (2.5 bpw) | QTIP TCQ `K=6` (3.0 bpw) | 4-bit RHT+GPTQ (`qwen4_v5_ultra`) |
+| Effective bits/weight | `3.03125 bpw` (`3.1875` w/ hdr) | `2.03125 bpw` (`2.1875` w/ hdr) | `2.0 bpw` (`2.1875` w/ hdr) | `2.5 bpw` (`2.6875` w/ hdr) | `3.0 bpw` (`3.1875` w/ hdr) | `4.1875 bpw` w/ hdr |
+| Superblock size (256 w) | **`102 B`** (`6 B` + `32 × 3 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`70 B`** (`6 B` + `32 × 2 B`) | **`86 B`** (`6 B` + `80 B`) | **`102 B`** (`6 B` + `96 B`) | **`134 B`** (`6 B` + `128 B`) |
+| Header layout | `fp16 D` + `4 × u8 u[0..3]` (per 64 w) | Same | Same | Same | Same | Same |
+| Effective scale | `eff[g] = D × (u[g] / 255.0f)` | Same | Same | Same | Same | Same |
+| Decode LUT | None (exact ALU) | Optional 512 KiB | **2 KiB LDS** (bit-31 parity) | **256 B `__constant__`** | **256 B `__constant__`** | None (exact ALU) |
+| `code_signed(code)` | `true` | `true` | `true` | `true` | `true` | `true` |
+| `S_xd` scaling | **None** | **None** | **None** | **None** | **None** | **None** |
+| GGUF GGML Type ID | `44` (`QK=512, 194 B`) | `45` (`QK=512, 130 B`) | **`47`** (`QK=256, 70 B`) | **`48`** (`QK=256, 86 B`) | **`49`** (`QK=256, 102 B`) | **`50`** (`QK=256, 134 B`) |
+| Required manifest tensors | `odce8.rht_signs.2048`, `.512` | Same | Same | Same | Same | Same |
 
 ### Execution Flow (Identical Across All Backends)
 1. **Input rotation:** `x_r = RHT(x, signs_2048)` (`inv = 0`, normalized by `1 / sqrt(2048)`).
@@ -37,8 +37,10 @@ Canonical specification, backend support matrix, build instructions, runtime fla
 - **Wide 16-bit QTIP loads & E8P12 LDS bit-31 parity (`S-003`):** Moves `E8P12` (code `11`) 2 KiB LUT to LDS with bit-31 parity (`PF32 1.619 → 1.223 ms`, `1.32×` faster); keeps `QTIP` (codes `12/13`) `256 B` LUT in `__constant__` with wide aligned 16-bit window loads (`+9.0%` decode, `+3.0%` prefill on RDNA4).
 - **1-GPU `gdn_s4` trunk compaction (`STRATA_Q4_TRUNK_COMPACT=gdn_s4`):** Opt-in load-time compaction keeping `hyper_connection` and `shared_expert` in `S8_K` while shrinking GDN trunk projections to fit all `10,240/10,240` full-3-bit experts on a single 16 GB GPU (`16/16`, `0 loops`).
 
+- **Dual-GPU Expert-Parallel MoE (`--ep-gpu2`, `T-022`):** Splits routed MoE experts `[0, split_e)` / `[split_e, n_exp)` across two GPUs with direct zero-host-sync P2P on Linux ROCm/CUDA & Windows NVIDIA CUDA, and WDDM-safe async pinned handoff on Windows ROCm (`Test N ep_split_merge max_abs_diff = 8.94e-08`). On Windows ROCm WDDM without P2P, prefer `--gpu2 1` layer-pipeline (`68–70 t/s` plain, `100.7–115.0 t/s` MTP vs. `21–24 t/s` host-staged EP).
+
 ### Quantization Algorithm Upgrades (`OctaQuanta` Tier 1 & Tier 2)
-All Tier 2 (`v4`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwen4_strata_v2.py`) with:
+All Tier 2 (`v5`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwen4_strata_v2.py`) with:
 - **Exact Voronoi boundary projection + Panel-64 multi-pass LDL-CD (`cd_sweeps=2`):** Replaces the `0.90×` shrink/zero fallback (`T-003`).
 - **Per-64 Hessian-weighted optimal scales + 2-pass Gauss-Seidel refit:** Uses `.strata v1.1` `fp16 D + 4× u8` sub-scales with zero extra bytes (`T-004`).
 - **Diverse train-only closed-loop calibration (`T-005`):** Propagates quantized activations layer-to-layer so downstream routers adapt.
@@ -52,7 +54,7 @@ All Tier 2 (`v4`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx1030`..`gfx1201` (RDNA2/3/4, Strix Halo) | ✅ | ✅ (S-003 LDS/const) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–L `ALL PASS`, `0.000000e+00` diff, `212.5 t/s` peak / `173.8 t/s` avg16 / `2,662 t/s` prefill) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–N `ALL PASS`, `0.000000e+00` diff, `160.6 t/s` avg16 / `3,177 t/s` prefill 1× GPU; `102.7 t/s` Ultra 2× GPU) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
 | **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
 | **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
@@ -66,7 +68,7 @@ All Tier 2 (`v4`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 ### AMD ROCm / HIP (Windows & Linux)
 ```bash
 # Windows (from a VS2022 vcvars64.bat shell with <ROCM_ROOT> set to your ROCm SDK directory):
-cmake -S engine/src/q4lite -B build-q4lite-hip-win -G Ninja \
+cmake -S engine/src/q4lite -B build-q4lite-hip -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="<ROCM_ROOT>/lib/llvm/bin/clang.exe" \
   -DCMAKE_CXX_COMPILER="<ROCM_ROOT>/lib/llvm/bin/clang++.exe" \
@@ -77,7 +79,7 @@ cmake -S engine/src/q4lite -B build-q4lite-hip-win -G Ninja \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="<ROCM_ROOT>" \
   -DCMAKE_HIP_FLAGS="--rocm-path=<ROCM_ROOT> --rocm-device-lib-path=<ROCM_ROOT>/lib/llvm/amdgcn/bitcode" \
   -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1201 -DQ4LITE_VENDORED_ZSTD=ON
-cmake --build build-q4lite-hip-win --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j 12
+cmake --build build-q4lite-hip --target strata-q4-lite q4_odce8_gpu_test q4_specmoeoff_cpu_test -j 12
 
 # Linux:
 cmake -S engine/src/q4lite -B build-q4lite-hip -G Ninja -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH="gfx1201"
