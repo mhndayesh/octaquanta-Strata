@@ -120,7 +120,8 @@ __constant__ uint32_t c_e8p_tab[512];
 __constant__ uint32_t c_trit_tab[512];
 __constant__ uint32_t c_e8p12_tab[512];
 __constant__ uint8_t  c_e8p12_par[256];
-__constant__ int8_t   c_qtip_lut[256];
+alignas(16) __constant__ int8_t   c_qtip_lut[256];
+__device__ uint16_t g_qtip25_pair_lut[8192];
 __device__ uint32_t g_trit_tab[512];
 __constant__ int c_use_const_lut;
 
@@ -130,13 +131,19 @@ int lut_mode() {
     return m;
 }
 
-constexpr size_t tab_bytes(int C) { return (C == 1 || C == 7 || C == 11) ? 2048 : 0; }
-constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : 1; }
+constexpr size_t tab_bytes(int C) { return (C == 1 || C == 7 || C == 11) ? 2048 : ((C == 12 || C == 13) ? 256 : 0); }
+constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : ((C == 12 || C == 13) ? 64 : 1); }
 
 template <int C, int L = 0>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
     if constexpr (C == 11) {
         for (int i = tid; i < 512; i += nt) s_tab[i] = c_e8p12_tab[i];
+        __syncthreads();
+        return;
+    }
+    if constexpr (C == 12 || C == 13) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(c_qtip_lut);
+        for (int i = tid; i < 64; i += nt) s_tab[i] = src[i];
         __syncthreads();
         return;
     }
@@ -192,7 +199,7 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- weight unpack: 8 weights of a lane as 2 words of 4 bytes
 // bytes are the unsigned bit patterns of codes 2..6 (q = byte - half) and signed int8 integers for codes 1, 7, 8
-template <int C, int L = 0>
+template <int C, int L = 0, bool UseLdsQtip = true>
 __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1,
                                         const uint64_t* odce8_lut = nullptr) {
     if constexpr (L == 0 && C == 7) {   // the 0.2.29 code (shared table only)
@@ -277,9 +284,11 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
             w1 = q1 + 0x01010101u;
         }
     } else if constexpr (C == 12) {
-        qtip_decode_lane_i8_t<5>(blk + 6, lane, c_qtip_lut, w0, w1);
+        if constexpr (!UseLdsQtip) qtip_decode_lane_pairlut_i8_t<5>(blk + 6, lane, g_qtip25_pair_lut, w0, w1);
+        else                       qtip_decode_lane_i8_t<5>(blk + 6, lane, tab ? reinterpret_cast<const int8_t*>(tab) : c_qtip_lut, w0, w1);
     } else if constexpr (C == 13) {
-        qtip_decode_lane_i8_t<6>(blk + 6, lane, c_qtip_lut, w0, w1);
+        if constexpr (!UseLdsQtip) qtip_decode_lane_i8_t<6>(blk + 6, lane, c_qtip_lut, w0, w1);
+        else                       qtip_decode_lane_i8_t<6>(blk + 6, lane, tab ? reinterpret_cast<const int8_t*>(tab) : c_qtip_lut, w0, w1);
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -370,10 +379,10 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
                         w1[r] = q32[1];
                     }
                 } else {
-                    unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
+                    unpack8<C, L, false>(blk, lane, tab, w0[r], w1[r], odce8_lut);
                 }
             } else {
-                unpack8<C, L>(blk, lane, tab, w0[r], w1[r], odce8_lut);
+                unpack8<C, L, false>(blk, lane, tab, w0[r], w1[r], odce8_lut);
             }
         }
         if constexpr (!Q8) {
@@ -450,7 +459,9 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
     const size_t row_hot_stride = hot_p5 ? (static_cast<size_t>(K >> 8) * 160u) : static_cast<size_t>(K);
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if constexpr (C != 12 && C != 13) {
+            fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        }
         const int nsb = K >> 8;
         const uint8_t* rp[kRB];
         const int8_t* hrp[kRB];
@@ -678,7 +689,9 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
     const int row0 = (blockIdx.x * 4 + warp) * kGRB;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if constexpr (C != 12 && C != 13) {
+            fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        }
         const int nsb = K >> 8;
         const uint8_t* rp[kGRB];
         const int8_t* hrp[kGRB];
@@ -918,8 +931,8 @@ __global__ void __launch_bounds__(256) k_grouped_rdna2_t32(const uint8_t* __rest
                 const float eff0 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk0)))) * div255(blk0[2 + g]);
                 const float eff1 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk1)))) * div255(blk1[2 + g]);
                 uint32_t w00, w01, w10, w11;
-                unpack8<C, L>(blk0, lane, s_tab, w00, w01);
-                unpack8<C, L>(blk1, lane, s_tab, w10, w11);
+                unpack8<C, L, true>(blk0, lane, s_tab, w00, w01);
+                unpack8<C, L, true>(blk1, lane, s_tab, w10, w11);
                 float q0[8], q1[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -1022,8 +1035,8 @@ __global__ void __launch_bounds__(256) k_grouped_rdna2_q8_t32(const uint8_t* __r
                 const float eff0 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk0)))) * div255(blk0[2 + g]) * kHalfScale;
                 const float eff1 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk1)))) * div255(blk1[2 + g]) * kHalfScale;
                 uint32_t w00, w01, w10, w11;
-                unpack8<C, L>(blk0, lane, s_tab, w00, w01);
-                unpack8<C, L>(blk1, lane, s_tab, w10, w11);
+                unpack8<C, L, true>(blk0, lane, s_tab, w00, w01);
+                unpack8<C, L, true>(blk1, lane, s_tab, w10, w11);
                 const uint2 q0 = rdna2_i8_decode8<C>(w00, w01);
                 const uint2 q1 = rdna2_i8_decode8<C>(w10, w11);
                 for (int t = 0; t < cnt; ++t) {
@@ -1478,7 +1491,7 @@ __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __
         const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
         const float eff = D * div255(blk[2 + (lane >> 3)]);
         uint32_t w0, w1;
-        unpack8<C, L>(blk, lane, s_tab, w0, w1, odce8_lut);
+        unpack8<C, L, true>(blk, lane, s_tab, w0, w1, odce8_lut);
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[static_cast<size_t>(blockIdx.x) * 256 + lane * 8 + j] = qval<C>(qprep<C>(j < 4 ? w0 : w1), j & 3) * eff;
     });
@@ -1493,7 +1506,9 @@ __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __re
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if constexpr (C != 12 && C != 13) {
+            fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        }
         const int nsb = K >> 8;
         const uint8_t* rp[1] = {W + static_cast<size_t>(min(row, rows - 1)) * nsb * sb_bytes(C)};
         float acc[1][1];
@@ -1601,6 +1616,16 @@ bool moe_init(int device) {
         ok = cudaMemcpyToSymbol(c_e8p12_tab, cb12_packed, 2048) == cudaSuccess &&
              cudaMemcpyToSymbol(c_e8p12_par, par12, 256) == cudaSuccess &&
              cudaMemcpyToSymbol(c_qtip_lut, kQtipGaussLutI8, 256) == cudaSuccess;
+        if (ok) {
+            uint16_t h_p25[8192];
+            for (uint32_t u = 0; u < 8192; ++u) {
+                const uint32_t h = qtip_hash_u(u);
+                const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(kQtipGaussLutI8[h & 0xFFu]));
+                const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(kQtipGaussLutI8[(h >> 8) & 0xFFu]));
+                h_p25[u] = static_cast<uint16_t>(b0 | (b1 << 8));
+            }
+            ok = cudaMemcpyToSymbol(g_qtip25_pair_lut, h_p25, sizeof(h_p25)) == cudaSuccess;
+        }
     }
     if (ok) (void)odce8_lut_ensure(dev);
     if (ok && arch::monomoe_on(dev)) monomoe_swapab_init(dev);

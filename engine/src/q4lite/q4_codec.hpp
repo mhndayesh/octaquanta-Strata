@@ -568,4 +568,60 @@ Q4_HD inline void qtip_decode_lane_i8(int K, const uint8_t* pl, int lane, const 
     else        qtip_decode_lane_i8_t<6>(pl, lane, lut, w0, w1);
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Pre-packed 16 KiB (K=5) / 32 KiB (K=6) pair-LUT QTIP decoder: zero hash ALU, 4x uint16_t L0/L1 loads, bit-exact.
+template <int K>
+__device__ __forceinline__ void qtip_decode_lane_pairlut_i8_t(
+        const uint8_t* pl, int lane, const uint16_t* pair_lut, uint32_t& w0, uint32_t& w1) {
+    uint32_t e[6];
+    if constexpr (K == 5) {
+        uint32_t win;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint32_t w_lo = qtip_ld16(pl + h0 * 2) | (qtip_ld16(pl + h0 * 2 + 2) << 16);
+            if (sh <= 2) {
+                win = (w_lo >> sh) & 0x3FFFFFFFu;
+            } else {
+                const uint32_t w_hi = qtip_ld16(pl + h0 * 2 + 4);
+                win = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFFFFFFu;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        uint64_t win64;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win64 = static_cast<uint64_t>(u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint64_t raw =
+                static_cast<uint64_t>(qtip_ld16(pl + h0 * 2)) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 2)) << 16) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 4)) << 32);
+            win64 = raw >> sh;
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = static_cast<uint32_t>((win64 >> (6 * i)) & 0x3FULL);
+    }
+    const uint32_t u0 = ((((e[0] << K) | e[1]) & 0xFFu) << K) | e[2];
+    const uint32_t u1 = ((((e[1] << K) | e[2]) & 0xFFu) << K) | e[3];
+    const uint32_t u2 = ((((e[2] << K) | e[3]) & 0xFFu) << K) | e[4];
+    const uint32_t u3 = ((((e[3] << K) | e[4]) & 0xFFu) << K) | e[5];
+    const uint32_t p0 = static_cast<uint32_t>(__ldg(pair_lut + u0));
+    const uint32_t p1 = static_cast<uint32_t>(__ldg(pair_lut + u1));
+    const uint32_t p2 = static_cast<uint32_t>(__ldg(pair_lut + u2));
+    const uint32_t p3 = static_cast<uint32_t>(__ldg(pair_lut + u3));
+    w0 = p0 | (p1 << 16);
+    w1 = p2 | (p3 << 16);
+}
+#endif
+
 }  // namespace strata::q4lite
