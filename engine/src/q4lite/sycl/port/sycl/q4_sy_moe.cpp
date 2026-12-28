@@ -840,6 +840,37 @@ void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, in
     });
 }
 
+void odce8_rht_b256(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s) {
+    if (N <= 0 || dim <= 0 || (dim % 256) != 0) return;
+    const int n_chunks = dim / 256;
+    const int n_blk = N * n_chunks;
+    sy::launch(s, n_blk, 256, 256 * sizeof(float), [=](sy::Blk b, char* raw_sm) {
+        float* sh = reinterpret_cast<float*>(raw_sm);
+        const int bid = b.bid(), tid = b.tid();
+        const int row = bid / n_chunks;
+        const int off = (bid % n_chunks) * 256;
+        const float* xr = x + static_cast<size_t>(row) * dim + off;
+        float* yr = y + static_cast<size_t>(row) * dim + off;
+        const int8_t* sr = signs + off;
+        const float v = xr[tid];
+        sh[tid] = inv ? v : (v * static_cast<float>(sr[tid]));
+        b.sync();
+        for (int step = 1; step < 256; step <<= 1) {
+            if (tid < 128) {
+                const int mask = step - 1;
+                const int i0 = ((tid & ~mask) << 1) | (tid & mask);
+                const int i1 = i0 + step;
+                const float a = sh[i0], c = sh[i1];
+                sh[i0] = a + c;
+                sh[i1] = a - c;
+            }
+            b.sync();
+        }
+        const float out_v = sh[tid] * 0.0625f;
+        yr[tid] = inv ? (out_v * static_cast<float>(sr[tid])) : out_v;
+    });
+}
+
 void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s) {
     const int P = N * top_k;
     if (P <= 0 || I <= 0 || I > 512 || (I & (I - 1)) != 0 || (I & 63) != 0) return;

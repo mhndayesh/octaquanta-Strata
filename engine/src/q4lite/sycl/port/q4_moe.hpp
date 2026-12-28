@@ -57,6 +57,8 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 
 // ODCE8 Kronecker RHT (codes 9/10): y = RHT(x, signs) (inv=0) or RHT_inv(x, signs) (inv=1) for dim in {512, 2048}.
 void odce8_rht(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s);
+// ODCE8 Block-256 Hadamard RHT (.strata v2): works for any dim > 0 with (dim % 256) == 0.
+void odce8_rht_b256(const float* x, const int8_t* signs, float* y, int N, int dim, int inv, cudaStream_t s);
 // ODCE8 MoE activation: out[p] = RHT(silu(RHT_inv(gate)) * RHT_inv(up), signs_512) (float or Q8_1).
 void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8, int N, int top_k, int I, cudaStream_t s);
 

@@ -14,6 +14,8 @@
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
+#include "strata/artifact/strata_reader.hpp"
+#include "v2_engine.hpp"
 
 #include "q4_engine.hpp"
 #include "q4_moe.hpp"
@@ -482,6 +484,36 @@ int main(int argc, char** argv) {
     for (const std::string& w : o.ignored)
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
     std::string err;
+    if (!o.model.empty()) {
+        strata::artifact::StrataFileReader v2_probe;
+        std::string probe_err;
+        if (v2_probe.open(o.model, probe_err)) {
+            uint64_t sv = 0;
+            if (v2_probe.manifest_top_uint("schema_version", sv) && sv == 2) {
+                v2_probe.close();
+                strata::v2::V2CliOpts v2o;
+                v2o.model = o.model;
+                v2o.ids_csv = o.ids_csv;
+                v2o.prompts = o.prompts;
+                v2o.eos_csv = o.eos_csv;
+                v2o.gen = o.gen;
+                v2o.max_tokens = o.max_tokens;
+                v2o.max_ctx = o.max_ctx;
+                v2o.kv_format = o.kv_format;
+                v2o.device = o.device;
+                v2o.temp = o.temp;
+                v2o.top_p = o.top_p;
+                v2o.top_k = o.top_k;
+                v2o.seed = o.seed;
+                v2o.info = o.info;
+                v2o.serve = o.serve;
+                v2o.version = o.version;
+                v2o.proto_out = serve_detail::g_out;
+                return strata::v2::v2_run_cli(v2o);
+            }
+            v2_probe.close();
+        }
+    }
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();

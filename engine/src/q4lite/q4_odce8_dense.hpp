@@ -1,0 +1,87 @@
+// src/q4lite/q4_odce8_dense.hpp - Dense ODCE8 / S_K / F16 GEMV & GEMM launchers for .strata v2.
+// Kept separate from q4_moe.hpp so existing v1.1 Qwen4 objects remain completely untouched.
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "ling32_kernels.hpp"
+
+namespace strata::q4lite::gpu {
+
+// Idempotent per-device initialization of E8P12 codebook, QTIP Gaussian LUT, and QTIP-2.5 pair-LUT.
+bool dense_odce8_init(int device);
+
+// Dense GEMV/GEMM with Q8_1 (64-wide) activations: codes 4 (S4_K), 8 (S8_K), 11 (E8P12), 12 (QTIP25), 13 (QTIP30).
+// W: [rows, K] row-major superblocks (K % 256 == 0).  x_q8: [N, K/64] Q8Blk.  out: [N, out_stride].
+void odce8_dense_gemv_q8(const uint8_t* W, int code, int rows, int K,
+                         const strata::ling32::gpu::Q8Blk* x_q8, int N,
+                         float* out, int out_stride, bool accumulate, cudaStream_t s);
+
+// Dense GEMV/GEMM with float32 activations: codes 4 (S4_K), 8 (S8_K), 11 (E8P12), 12 (QTIP25), 13 (QTIP30).
+// W: [rows, K] row-major superblocks (K % 256 == 0).  x: [N, K] float32.  out: [N, out_stride].
+void odce8_dense_gemv_f32(const uint8_t* W, int code, int rows, int K,
+                          const float* x, int N,
+                          float* out, int out_stride, bool accumulate, cudaStream_t s);
+
+// Dense FP16 linear for non-256 fallback projections (arbitrary K > 0).
+// W: [rows, K] row-major fp16.  x: [N, K] float32.  out: [N, out_stride].
+void odce8_dense_f16_linear(const uint16_t* W, int rows, int K,
+                            const float* x, int N,
+                            float* out, int out_stride, bool accumulate, cudaStream_t s);
+
+// Exact CPU float32 reference for codes {4, 8, 11, 12, 13} (used by unit tests).
+void odce8_dense_cpu_ref(const uint8_t* W, int code, int rows, int K,
+                         const float* x, int N, float* out);
+
+// ============================================================================
+// Generic `.strata v2` MoE kernels (requires H % 256 == 0, moe_I % 256 == 0, E <= 512, n_group <= 64)
+// ============================================================================
+
+struct V2ExpertDesc {
+    uint64_t gu_off;   // byte offset in Section 4 to W_gu [2*moe_I, H]
+    uint64_t dn_off;   // byte offset in Section 4 to W_dn [H, moe_I]
+    uint8_t  gu_code;  // 4=S4_K, 8=S8_K, 11=E8P12, 12=QTIP25, 13=QTIP30
+    uint8_t  dn_code;
+    uint16_t pad[3];
+};
+
+// Generic MoE router: router_type 0=softmax, 1=sigmoid_bias (+ optional grouped top-k & exp_bias).
+void odce8_v2_moe_router(
+    const float* logits, const float* exp_bias,
+    int N, int E, int top_k, int router_type, int norm_topk_prob,
+    float w_scale, int n_group, int topk_group,
+    int32_t* out_ids, float* out_wts, cudaStream_t s);
+
+// Bitmask helper for code_mask arguments: bit (code) set if any expert in the layer uses `code`.
+inline uint32_t v2_code_bit(int code) {
+    return (code >= 0 && code < 32) ? (1u << code) : 0u;
+}
+
+// Routed Gate+Up projection reading Section 4 expert slabs `[W_gu (2*moe_I, H) | W_dn (H, moe_I)]`.
+void odce8_v2_moe_gu_q8(
+    const uint8_t* slab_base, const V2ExpertDesc* descs, uint32_t code_mask,
+    const int32_t* topk_ids, const strata::ling32::gpu::Q8Blk* x_q8,
+    int N, int top_k, int H, int moe_I,
+    float* gu_rot_out, cudaStream_t s);
+
+// Fused inverse Block-256 RHT -> SiLU/GeGLU -> forward Block-256 RHT -> Q8_1 quantize.
+void odce8_v2_moe_act_rht_q8(
+    const float* gu_rot, const int8_t* signs_i,
+    strata::ling32::gpu::Q8Blk* act_q8,
+    int M_pairs, int moe_I, int act_type, cudaStream_t s);
+
+// Routed Down projection reading Section 4 expert slabs `[W_dn (H, moe_I)]`.
+void odce8_v2_moe_dn_q8(
+    const uint8_t* slab_base, const V2ExpertDesc* descs, uint32_t code_mask,
+    const int32_t* topk_ids, const strata::ling32::gpu::Q8Blk* act_q8,
+    int N, int top_k, int H, int moe_I,
+    float* dn_rot_out, cudaStream_t s);
+
+// Fused weighted expert combine + inverse Block-256 RHT.
+void odce8_v2_moe_merge_inv_rht(
+    const float* dn_rot, const float* topk_wts, const int8_t* signs_h,
+    float* out, int N, int top_k, int H, cudaStream_t s);
+
+}  // namespace strata::q4lite::gpu

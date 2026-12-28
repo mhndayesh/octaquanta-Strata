@@ -13,6 +13,8 @@ on:
     paths:
       - .github/workflows/q4lite-odce8-ci.yml
       - docs/ODCE8_STANDARD.md
+      - engine/include/strata/v2/**
+      - engine/src/v2/**
       - engine/src/q4lite/**
       - engine/tests/q4lite/**
       - engine/metal/**
@@ -20,6 +22,8 @@ on:
     paths:
       - .github/workflows/q4lite-odce8-ci.yml
       - docs/ODCE8_STANDARD.md
+      - engine/include/strata/v2/**
+      - engine/src/v2/**
       - engine/src/q4lite/**
       - engine/tests/q4lite/**
       - engine/metal/**

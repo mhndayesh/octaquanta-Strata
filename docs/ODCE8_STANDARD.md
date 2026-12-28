@@ -164,6 +164,25 @@ Canonical all-7 benchmark & 3K/8K/16K context audit (`OctaQuanta/audits/t026_tun
 
 ---
 
+## 7. Multi-Architecture `.strata v2` (`schema_version = 2`)
+
+In addition to Qwen4-35B-A3B (`.strata v1.1`), `strata-q4-lite` on **CUDA and ROCm/HIP** automatically detects and executes generic **`.strata v2`** transformer files (`schema_version = 2`) produced by `OctaQuanta`'s unified streaming quantizer (`python -m octaquanta.quantize_model`). Intel SYCL and Apple Metal backends carry the Block-256 RHT kernel support.
+
+### Supported Architecture Families
+| Category | Families | Attention | FFN / Routing | Notes |
+|---|---|---|---|---|
+| **Dense** | `llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3` | GQA (optional QK-norm, softcap, SWA, NoPE, local/global RoPE & `linear`/`llama3`/`yarn` scaling) | `dense_swiglu` / `dense_geglu` | `rmsnorm` & `rmsnorm_plus1` (Gemma `+1`), tied or untied `lm_head`, non-256 projections fall back to `F16` (`S8_K` when `K % 256 == 0`) |
+| **Generic MoE** | `qwen3_moe`, `mixtral` | GQA (QK-norm on Qwen3-MoE, SWA on Mixtral) | `moe_swiglu` (`softmax` top-k) | Section 3/4 16 KiB-aligned per-expert slabs, uniform or mixed codecs (`fast_mix`, `mix_e8p12_qtip30`) |
+| **DeepSeek MLA** | `deepseek_v2`, `deepseek_v3` | Absorbed MLA (`c_kv | k_pe` latent cache, interleaved RoPE) | Leading dense layers + `sigmoid_bias` / grouped top-k MoE + shared expert | Compressed latent KV cache (`--kv fp16|int8|q4_0`), zero global score buffer |
+
+### Key Design Properties
+- **Block-256 Kronecker RHT (`odce8_rht_block_size = 256`):** Uses `1 KiB` LDS and works for any projection dimension divisible by 256 (`q4_odce8_v2.{hpp,cu}`).
+- **Shared Section 3/4 Container Format:** Uses the same 16 KiB-aligned header, ZSTD Section 0 manifest (`num_physical_layers` × `num_experts_per_layer` top-level keys), Section 1 trunk arena, Section 3 32 B `StrataExpertEntry` directory, and Section 4 expert slabs — zero changes to `StrataFileReader`.
+- **Dual-Output Pipeline:** `octaquanta.quantize_model --format both` emits both `.strata v2` (for `strata-q4-lite`) and standard GGUF v3 (GGML types `47–50` + `odce8.rht_signs.*` for `octaquanta-llama.cpp`).
+- **HIP/CUDA Graph Capture & `--serve`:** Fixed device buffer addresses and on-device `*d_pos` allow automatic decode graph capture (`STRATA_V2_NO_GRAPH=1` to disable) and full `--info` / `--ids` / `--prompts` / `--serve` compatibility.
+
+---
+
 ## Ecosystem Links
 
 - **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)

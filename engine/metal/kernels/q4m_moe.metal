@@ -241,6 +241,31 @@ kernel void q4m_odce8_rht(device const float* x [[buffer(0)]], device const char
     }
 }
 
+// ODCE8 Block-256 Hadamard RHT (.strata v2): grid=(dim/256, N), tg=(256, 1)
+kernel void q4m_odce8_rht_b256(device const float* x [[buffer(0)]], device const char* signs [[buffer(1)]],
+                               device float* y [[buffer(2)]], constant int& dim [[buffer(3)]], constant int& inv [[buffer(4)]],
+                               uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[256];
+    const uint off_c = gid.x * 256u;
+    const ulong off = (ulong)gid.y * (ulong)dim + (ulong)off_c;
+    const float v = x[off + tid];
+    sh[tid] = inv ? v : (v * float(signs[off_c + tid]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 1; step < 256u; step <<= 1) {
+        if (tid < 128u) {
+            const uint mask = step - 1u;
+            const uint i0 = ((tid & ~mask) << 1) | (tid & mask);
+            const uint i1 = i0 + step;
+            const float a = sh[i0], c = sh[i1];
+            sh[i0] = a + c;
+            sh[i1] = a - c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float out_v = sh[tid] * 0.0625f;
+    y[off + tid] = inv ? (out_v * float(signs[off_c + tid])) : out_v;
+}
+
 // ODCE8 MoE activation: act[p] = RHT(silu(RHT_inv(gate)) * RHT_inv(up), signs_512)
 kernel void q4m_odce8_moe_act(device const float* gu [[buffer(0)]], device const char* signs [[buffer(1)]],
                               device float* act [[buffer(2)]], constant int& n_ff [[buffer(3)]],
