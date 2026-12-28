@@ -5,20 +5,33 @@
 ![OctaQuanta (ODCE8) Tier 2 v5](assets/benchmarks/octaquanta_v5_hero.png)
 
 > [!WARNING]
-> **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` tensor layouts, runtime flags, and benchmarks may evolve.
+> **Experimental:** OctaQuanta (`ODCE8`) for Strata is under active development. `.strata v1.1` / `.strata v2` tensor layouts, runtime flags, and benchmarks may evolve.
 
 > [!NOTE]
 > **AMD CDNA, RDNA1, RDNA2 & RDNA3/3.5 Support (`T-021`/`T-022`) — No Real Non-RDNA4 Benchmarks Yet:**
 > Full build & kernel support is included for **AMD CDNA** (`gfx906`, `gfx90a`, `gfx942`), **RDNA1** (`gfx1010`), **RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT), and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.strata` model files** (`10.5 KiB` LDS `sdot4` tiled prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, bit-exact Test M parity).
 > **Limitation:** **No real RDNA1/2/3 or CDNA hardware benchmarks have been measured yet** — all published live speed numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. Other arches were verified via cross-compilation, ISA inspection, and forced-kernel execution on RDNA4. Community benchmark reports are welcome.
 
-Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`) — with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
+Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`), **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`), and 4-bit **`S4_K`** (`code 4`) — across **both** multi-architecture **`.strata v2` (`schema_version=2`)** models (**Dense, MoE, and DeepSeek MLA** with Block-256 RHT, GeGLU, and HIP/CUDA Graph capture) and **`.strata v1.1`** (`Qwen4-35B-A3B`). Includes matrix-free Kronecker `RHT`, bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
 
-> **Compatibility Notice:** OctaQuanta `.strata v1.1` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF).
+> **Compatibility Notice:** OctaQuanta `.strata v1.1` and `.strata v2` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF).
 
 ---
 
-## Model Card — `Qwen4-35B-A3B` OctaQuanta Tier 2 (`v5`) Strata
+## Supported Model Architectures (`.strata v2` & `.strata v1.1`)
+
+`strata-q4-lite` automatically detects **`schema_version = 2`** (`.strata v2` produced by `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta)) vs. **`.strata v1.1`** (`qwen4_moe`):
+
+| Category | Families | Attention | FFN / Routing | Format |
+| --- | --- | --- | --- | --- |
+| **Dense** | `llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3` | GQA (optional QK-norm, softcap, SWA, NoPE, RoPE scaling) | `dense_swiglu` / `dense_geglu` | `.strata v2` (CUDA & ROCm/HIP) |
+| **Generic MoE** | `qwen3_moe`, `mixtral` | GQA (QK-norm on Qwen3-MoE, SWA on Mixtral) | `moe_swiglu` (`softmax` top-k, uniform or mixed codecs) | `.strata v2` (CUDA & ROCm/HIP) |
+| **DeepSeek MLA** | `deepseek_v2`, `deepseek_v3` | Absorbed MLA (`c_kv \| k_pe` latent cache, `--kv fp16\|int8\|q4_0`) | Dense + `sigmoid_bias` / grouped top-k MoE + shared expert | `.strata v2` (CUDA & ROCm/HIP) |
+| **Hybrid MoE+GDN+PLE** | `qwen4_moe` (`Qwen4-35B-A3B`) | GDN + QSA + 4-stream HC + PLE/Engram | `moe_swiglu` + MTP (`blk.40`) | `.strata v1.1` (all backends) |
+
+---
+
+## Published Flagship Model Card — `Qwen4-35B-A3B` OctaQuanta Tier 2 (`v5`) Strata
 
 **Hugging Face Repo:** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) · **Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0)
 
@@ -44,10 +57,10 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–N `PASS` incl. `hc_read_fused_fn` `14/14` MTP parity, `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to `193.4 t/s` MTP / `174.9 t/s` @ 16K) |
-| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9..13` wired) |
-| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act`) |
-| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*`) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–S `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, & `hc_read_fused_fn` `14/14` MTP parity; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to `193.4 t/s` MTP / `174.9 t/s` @ 16K) |
+| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (`.strata v1.1` & `.strata v2`, unified prefill + `codes 4, 9..13` + Block-256 RHT wired) |
+| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act` + Block-256 RHT) |
+| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*` + Block-256 RHT) |
 | **x86-64 / ARM64 CPU Offload** | AVX2 / AVX-512 SpecMoEOff++ & portable C++20 | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00` on x86-64) |
 
 ---
@@ -101,7 +114,13 @@ cmake --build build-q4lite-sycl --target strata-q4-lite -j
 ### 3. Run
 
 ```bash
-# 1-GPU (qwen4_v5_mix_e8p12_qtip30 + MTP(2) Q4-MALL — S-004/S-005/ACT_Q8/hot5 auto-enabled on ODCE8!)
+# Any .strata v2 model (Dense / MoE / DeepSeek MLA — auto-detects schema_version=2, no --ple-gguf needed)
+./strata-q4-lite \
+  --model <path/to/model_v2.strata> \
+  --kv int8 --serve
+# (--kv: fp16 | int8 | q4_0; decode HIP/CUDA graphs auto-enabled, override with STRATA_V2_NO_GRAPH=1)
+
+# 1-GPU Qwen4-35B-A3B .strata v1.1 (qwen4_v5_mix_e8p12_qtip30 + MTP(2) Q4-MALL — S-004/S-005/ACT_Q8/hot5 auto-enabled on ODCE8!)
 ./strata-q4-lite \
   --model ./Qwen4-35B-A3B-OctaQuanta-Strata/qwen4_v5_mix_e8p12_qtip30.strata \
   --ple-gguf ./Qwen4-35B-A3B-OctaQuanta-Strata/Qwen4-35B-A3B-PLE-Q4_0.gguf \
