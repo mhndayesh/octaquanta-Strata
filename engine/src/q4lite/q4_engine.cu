@@ -1406,8 +1406,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
-                   (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
+        } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (m_->odce8_rht || bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+                   (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
         } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!has_data(hw.inject) || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, has_data(hw.inject) ? hw.inject.qp : nullptr, has_data(hw.inject) ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
