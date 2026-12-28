@@ -77,12 +77,6 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 // ye[p][r] = W_dn(row r) . act[p], r < D.
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs = nullptr, const int8_t* const* odce8_hot = nullptr, int odce8_hot_bits = 8);
-// Persistent single-launch fused ODCE8 MoE (N=1, top_k=8, D=2048, I=512, FP32 acts): gu + RHT_inv(512) + SiLU*u + RHT_fwd(512) + dn in one kernel.
-bool odce8_moe_fused_ok(int top_k, int D, int I);
-void odce8_moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I,
-                             const float* act_in, const int8_t* signs_512, float* gu, float* ye, int* ctr,
-                             const uint8_t* const* slab_ptrs, const int8_t* const* odce8_hot_gu, const int8_t* const* odce8_hot_dn,
-                             int odce8_hot_bits, cudaStream_t s);
 
 // One token, top_k == 8, I == 512 (or 128 * k up to 1024), D % 256 == 0: the three stages in one persistent kernel.  gu: scratch [top_k][2I] floats, ye: [top_k][D], ctr: 32 zeroed ints (self-resetting).
 bool moe_experts_fused_ok(int top_k, int D, int I);

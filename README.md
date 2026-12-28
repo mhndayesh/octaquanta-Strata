@@ -26,13 +26,13 @@ Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.ggu
 
 | File | Codec | Size | Best For |
 | --- | --- | ---: | --- |
-| **`qwen4_v5_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (**`191.9 t/s`** MTP, `2,970 t/s` `pp512`, `7.477` PPL) |
-| **`qwen4_v5_fast_mix.strata`** | `E8P12 + S4_K` *(promoted)* | `13.71 GB` | Fastest 1× 16 GB plain/prefill (**`106.1 t/s` / `3,021 pp512`**, `177.7` MTP, `7.374` PPL) |
-| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Balanced 1× 16 GB all-rounder (`137.8 t/s` MTP, `7.330` PPL) |
-| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.284`, `134.8 t/s` MTP) |
-| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | Near-FP8 quality (`7.214` PPL, `+0.12%` vs FP8; `93.4 t/s` MTP 2× GPU) |
-| **`qwen4_v5_ultra_lite.strata`** | `QTIP-3.0 + S4_K` *(promoted)* | `17.47 GB` | **Beats FP8 (`7.199` PPL, `-0.11%` vs FP8; `116.9 t/s` `--spec 3` 2× GPU)** |
-| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.166` PPL, `-0.56%` vs FP8; `190.7 t/s` `--spec 3` 2× GPU)** |
+| **`qwen4_v5_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (**`193.4 t/s`** MTP / `174.9` @ 16K, `7.4808` PPL `q4_0`) |
+| **`qwen4_v5_fast_mix.strata`** | `E8P12 + S4_K` *(promoted)* | `13.71 GB` | Fastest 1× 16 GB all-around (**`190.0 t/s`** MTP `q4_0` / `156.3` @ 16K, `7.3622` PPL `q8v4`) |
+| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Balanced 1× 16 GB all-rounder (`139.9 t/s` MTP / `141.0` @ 16K, `7.3119` PPL `q8v4`) |
+| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.2809` `q8_0`, `153.2 t/s` MTP / `112.5` @ 16K) |
+| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | **Beats FP8** (`7.1815` PPL `q8v4`; 1× spill `44.2–45.0` @ 8K/16K; 2× GPU for peak speed) |
+| **`qwen4_v5_ultra_lite.strata`** | `QTIP-3.0 + S4_K` *(promoted)* | `17.47 GB` | Near-Ultra 2× 16 GB (**`184.5 t/s`** `--spec 3` / `126.8` @ 16K, `7.2256` PPL) |
+| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.1689` PPL `q8_0` / `7.1656` `f16` vs FP8 `7.2061`; `188.0 t/s` `--spec 3` / `133.6` @ 16K)** |
 | `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
 | `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
 
@@ -44,7 +44,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–N `PASS`, `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to `160.6 t/s` avg16 / `3,177 t/s` prefill) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–N `PASS` incl. `hc_read_fused_fn` `14/14` MTP parity, `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to `193.4 t/s` MTP / `174.9 t/s` @ 16K) |
 | **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (unified prefill + `codes 9..13` wired) |
 | **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act`) |
 | **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*`) |
@@ -54,7 +54,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ## Visual Benchmarks (1× 16 GB RX 9070 XT vs. Official BF16 & FP8)
 
-Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, plus **`T-023`** `QTIP-2.5` 16 KiB pair-LUT `245 GB/s` decode & 256 B LDS prefill). All 4 `2–3 bit` Tier 2 (`v5`) variants fit **`10,240 / 10,240` experts in 1× 16 GB VRAM** (`QTIP-3.0`: `pp512` **`2,728 t/s`**, `93.5` plain / `114.1` MTP2); **`qwen4_v5_ultra` (`19.92 GB`)** fits `10,240 / 10,240` on 2× 16 GB (`--gpu2 1 --spec 3`, **`184.7 t/s`**, 32/32 exact greedy match!).
+Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, WDDM reserve headroom, 16K auto-`k8v4`, and `hc_read_fused_fn` `14/14` MTP greedy parity). Highlights: **`e8p12`** **`193.4 t/s`** MTP / **`174.9 t/s`** @ 16K, **`fast_mix`** **`190.0 t/s`** MTP (`q4_0`) / **`156.3 t/s`** @ 16K, and **`ultra` (`19.92 GB`)** on 2× 16 GB (`--gpu2 1 --spec 3`, **`188.0 t/s`** short / `135.5` @ 8K / `133.6` @ 16K, **`7.1689` PPL `q8_0`** beating FP8 `7.2061`).
 
 ![Qwen4-35B-A3B Quality vs Size](assets/benchmarks/bench_quality_vs_size.png)
 

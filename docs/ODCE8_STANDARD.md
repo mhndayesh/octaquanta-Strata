@@ -44,7 +44,7 @@ All Tier 2 (`v5`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 - **Exact Voronoi boundary projection + Panel-64 multi-pass LDL-CD (`cd_sweeps=2`):** Replaces the `0.90×` shrink/zero fallback (`T-003`).
 - **Per-64 Hessian-weighted optimal scales + 2-pass Gauss-Seidel refit:** Uses `.strata v1.1` `fp16 D + 4× u8` sub-scales with zero extra bytes (`T-004`).
 - **Diverse train-only closed-loop calibration (`T-005`):** Propagates quantized activations layer-to-layer so downstream routers adapt.
-- **Global Dyer-Zemel MCKP sensitivity knapsack (`T-006`):** Allocates `E8P12` vs `QTIP-3.0` separately for `gate/up` and `down` projections across all 40 layers (`v4_mix_e8p12_qtip30`).
+- **Global Dyer-Zemel MCKP sensitivity knapsack (`T-006`):** Allocates `E8P12` vs `QTIP-3.0` separately for `gate/up` and `down` projections across all 40 layers (`qwen4_v5_mix_e8p12_qtip30`).
 - **Gaussian-matched codecs (`T-008`, `T-009`):** `E8P12` (`code 11`, `65,536/65,536` unique points, replacing degenerate `S2_E8P` `13,185` pts) and `QTIP-2.5/3.0` (`code 12/13`, `S=256` trellis + `256 B` Gaussian LUT).
 - **Export & stability fixes (`T-015`, `T-017`):** `(device.type, index)` device cache isolation in Python packers, `use_gptq=False` identity-Hessian fast path, and per-`buft` `odce8_rht_signs_by_buft` in `octaquanta-llama.cpp`.
 
@@ -54,7 +54,7 @@ All Tier 2 (`v5`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–N `ALL PASS`, `0.000000e+00` diff, `160.6 t/s` avg16 / `3,177 t/s` prefill 1× GPU; `102.7 t/s` Ultra 2× GPU) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–N `ALL PASS`, `0.000000e+00` diff, `14/14` MTP parity, up to `193.4 t/s` MTP / `174.9 t/s` @ 16K 1× GPU; `188.0 t/s` Ultra 2× GPU) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
 | **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
 | **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
@@ -120,7 +120,8 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | `STRATA_Q4_TRUNK_COMPACT` | off | Opt-in 1-GPU full-3-bit compaction: `gdn_s4` (**16/16 verified**), `s4`, `s6` |
 | `--gpu2 <dev> --split-layer 24` | `-1` (auto **`24`** on 40L) | CPU-staged zero-P2P 2-GPU whole-layer pipeline |
 | `--embed-host off` | auto | Keep `embed_tokens` in VRAM on 2-GPU setups (`+5.3%` decode) |
-| `STRATA_ODCE8_FUSED` | **`0`** | Persistent fused kernel (regressed `-51%`/`-66%` on RDNA4 — keep `0`) |
+| `STRATA_WIN_WDDM_RESERVE_MB` / `--vram-reserve` | auto `min(1920, 12% VRAM)` | Windows WDDM VRAM cliff protection (`0` to disable) + Windows 16 GB MTP default chunk `512` (`T-026`) |
+| `--kv k8v4` | auto at `--max-ctx >= 16384` | Automatic on `<= 18 GiB` GPUs for ODCE8 models (`T-026`) |
 | `STRATA_Q4_GRAPH` | **`0`** | HIP Graph capture (diverges at token 2 on `odce8_rht` — keep `0`) |
 
 ### OS-Aware VRAM Safety Margins (`odce8_hot_cache_margin`)
@@ -133,18 +134,23 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ---
 
-## 5. Verified Benchmark Reference (1× 16 GB AMD RX 9070 XT, Auto-Enabled Defaults)
+## 5. Verified Benchmark Reference (RX 9070 XT, `T-026` / `v0.3.0`, Auto-Enabled Defaults)
 
 ![Qwen4-35B-A3B Quality vs Size](../assets/benchmarks/bench_quality_vs_size.png)
 
 ![Strata-odce8 Speed Benchmarks](../assets/benchmarks/bench_strata_speed.png)
 
-Fresh live `v5` benchmark (`audits/t020_qwen4_v5_all4_bench.json`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`):
-- **`qwen4_v5_e8p12`** (`11.86 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=3,010.9`, `tg128=83.70`, `avg16=91.68 t/s` | `MTP(2)` `pp512=3,177.3`, `tg128=156.35`, **`avg16=160.61 t/s`** | WT2 PPL **`7.4887`** (`-0.2225` vs `v4`).
-- **`qwen4_v5_mix_e8p12_qtip30`** (`13.71 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=2,949.1`, `tg128=96.58`, `avg16=90.73 t/s` | `MTP(2)` `pp512=2,887.9`, `tg128=106.60`, **`avg16=148.94 t/s`** | WT2 PPL **`7.3310`** (`-0.1379` vs `v4`).
-- **`qwen4_v5_qtip25`** (`13.88 GB`, `10,240/0`): **`16/16 (0 loops)`**, plain `pp512=2,725.8`, `tg128=70.06`, `avg16=82.39 t/s` | `MTP(2)` `pp512=2,805.3`, `tg128=132.77`, **`avg16=144.97 t/s`** | WT2 PPL **`7.2992`** (`-0.0410` vs `v4`).
-- **`qwen4_v5_qtip30`** (`15.89 GB`, `--vram-reserve 1024`, `9,444/796`): **`16/16 (0 loops)`**, plain `pp512=260.8`, `tg128=54.79`, `avg16=55.28 t/s` | `MTP(2)` `pp512=263.3`, `tg128=56.95`, **`avg16=66.94 t/s`** | WT2 PPL **`7.2370`** (`+0.43%` vs FP8).
-- Legacy Tier 1 `v3c_mixed_2b3b` (`13.36 GB`, `10,240/0`): `16/16`, plain `pp512=1,493.5`, `tg128=91.45`, `avg16=89.38 t/s` | `MTP(2)` `tg128=162.76`, `avg16=131.16 t/s`.
+![Usable 8K and 16K Real-Context Benchmarks](../assets/benchmarks/bench_context_8k_16k.png)
+
+Canonical all-7 benchmark & 3K/8K/16K context audit (`OctaQuanta/audits/t026_tuning_fa_kv4_all7.json`, `OctaQuanta/audits/t026_logs/README.md`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`; **`105/105` memo checks passed, `0` echoes, `0` loops**):
+- **`qwen4_v5_e8p12`** (`11.86 GB`, 1×): `104.0` plain / **`193.4 t/s`** MTP / `174.1` @ 8K / **`174.9` @ 16K** (`q4_0`) | WT2 PPL `7.4808` (`q4_0`).
+- **`qwen4_v5_fast_mix`** (`13.71 GB`, 1×): `100.1` plain / **`190.0 t/s`** MTP (`q4_0`) / `152.8` @ 8K / **`156.3` @ 16K** | WT2 PPL `7.3622` (`q8v4`).
+- **`qwen4_v5_mix_e8p12_qtip30`** (`13.71 GB`, 1×): `98.0` plain / `139.9` MTP / `154.2` @ 8K / `141.0` @ 16K | WT2 PPL `7.3119` (`q8v4`).
+- **`qwen4_v5_qtip25`** (`13.88 GB`, 1×): `94.0` plain / `153.2` MTP / `120.7` @ 8K / `112.5` @ 16K | WT2 PPL `7.2809` (`q8_0`).
+- **`qwen4_v5_qtip30`** (`15.89 GB`, 1× spill): `41.4` plain / `44.2–45.0` @ 8K/16K | WT2 PPL **`7.1815`** (`q8v4`, **beats FP8**).
+- **`qwen4_v5_ultra_lite`** (`17.47 GB`, 2×): `76.1` plain / **`184.5 t/s`** `--spec 3` / `130.2` @ 8K / `126.8` @ 16K | WT2 PPL `7.2256`.
+- **`qwen4_v5_ultra`** (`19.92 GB`, 2×): `90.3` plain / **`188.0 t/s`** `--spec 3` / `135.5` @ 8K / `133.6` @ 16K | WT2 PPL **`7.1689`** (`q8_0`, **beats FP8**).
+- **MTP parity fix (`T-026`):** `hc_read_fused_fn` enabled for ODCE8 verify windows (`I.spec_verify` included) — `14/14` (`2/2 IDENTICAL`, `rc=0`) on `filler_parity_128.ids` with `STRATA_ODCE8_ACT_Q8=1` ON.
 
 ---
 

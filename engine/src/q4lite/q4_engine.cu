@@ -135,11 +135,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         else gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, out, out_q8, s, slabs);
     };
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    static const bool use_odce8_fused = [] { const char* e = std::getenv("STRATA_ODCE8_FUSED"); return e && e[0] == '1'; }();
-    if (m.odce8_rht && use_odce8_fused && N == 1 && (!d_xr_q8 || !d_act_q8) && ms.q8_max == 0 && gpu::odce8_moe_fused_ok(c.top_k, c.D, c.I_moe)) {
-        gpu::odce8_moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, m.d_rht_signs_512,
-                                     d_gu, d_ye, ms.ctr, slabs, m.d_odce8_hot_gu, m.d_odce8_hot_dn, m.odce8_hot_bits, s);
-    } else if (!m.odce8_rht && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    if (!m.odce8_rht && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
