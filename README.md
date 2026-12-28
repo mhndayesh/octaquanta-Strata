@@ -91,9 +91,11 @@ hf download mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata \
   --local-dir ./Qwen4-35B-A3B-OctaQuanta-Strata
 ```
 
-### 2. Build `strata-q4-lite`
+### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** instructions.
+**Windows 9-Arch ROCm Prebuilt (`v0.4.0`):** Download **`octaquanta-strata-v0.4.0-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.4.0`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.4.0)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+
+See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
 ```bash
 # AMD ROCm / HIP (Linux)
