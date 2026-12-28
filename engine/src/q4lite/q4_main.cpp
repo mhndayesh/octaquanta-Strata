@@ -95,6 +95,7 @@ struct Opts {
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, gpu2 = -1, split_layer = -1, ep_gpu2 = -1, ep_split = -1, top = 256, spec = 2, kv_format = 0;
 #endif
     bool ep_gpu2_auto = false;
+    bool kv_set = false;      // --kv explicitly passed by user
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
@@ -241,6 +242,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0 | seal4 | seal2
             const std::string v = next();
+            o.kv_set = true;
             if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
             else if (v == "seal4") o.kv_format = 5; else if (v == "seal2") o.kv_format = 6;
             else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4, q4_0, seal4 or seal2\n"); return false; }
@@ -460,7 +462,15 @@ int main(int argc, char** argv) {
         size_t fr = 0, tot = 0;
         if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0) {
             const double tot_gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+#ifdef _WIN32
+            if (!o.mtp.empty() && tot_gib <= 18.0) {
+                o.max_tokens = 512;
+            } else {
+                o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
+            }
+#else
             o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
+#endif
         }
     }
 #endif
@@ -573,6 +583,25 @@ int main(int argc, char** argv) {
             std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
         }
     }
+#ifdef _WIN32
+    if (!o.info) {
+        uint64_t wddm_tot = 0;
+        bool wddm_igpu = false;
+        q4_free_device_bytes(o.device, &wddm_tot, &wddm_igpu);
+        if (!wddm_igpu && wddm_tot > 0 && !o.vram_reserve_set && o.vram_budget_gb < 0.0) {
+            uint64_t wddm_mb = std::min<uint64_t>(1920ull, (wddm_tot >> 20) * 12 / 100);
+            if (const char* wenv = std::getenv("STRATA_WIN_WDDM_RESERVE_MB")) {
+                const long long parsed = std::atoll(wenv);
+                wddm_mb = parsed > 0 ? static_cast<uint64_t>(parsed) : 0ull;
+            }
+            if (wddm_mb > 0) {
+                o.vram_reserve_mb += wddm_mb;
+                std::fprintf(stderr, "strata-q4-lite: note: Windows WDDM VRAM headroom +%llu MiB (reserve now %llu MiB; override with --vram-reserve or STRATA_WIN_WDDM_RESERVE_MB=0)\n",
+                             static_cast<unsigned long long>(wddm_mb), static_cast<unsigned long long>(o.vram_reserve_mb));
+            }
+        }
+    }
+#endif
     if (o.info) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
@@ -672,6 +701,11 @@ int main(int argc, char** argv) {
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
+    if (model.odce8_rht && !o.kv_set && o.max_ctx >= 16384 && total0 > 0 && total0 <= (18ull << 30)) {
+        o.kv_format = 3;  // k8v4: exact 8-bit K + rotated 4-bit V (~3x smaller KV, keeps experts in 16 GB VRAM)
+        std::printf("[OctaQuanta ODCE8] auto-selected --kv k8v4 for max_ctx=%d on %.1f GiB GPU to keep experts in VRAM (override with --kv fp16 or --kv q4_0)\n",
+                    o.max_ctx, static_cast<double>(total0) / 1073741824.0);
+    }
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
@@ -711,6 +745,48 @@ int main(int argc, char** argv) {
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
+    auto print_odce8_banner = [&]() {
+        if (!model.odce8_rht) return;
+        cudaDeviceProp dp{};
+        const bool has_dp = (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess);
+        const char* arch_s = "unknown";
+        const char* path_s = "CUDA";
+        char arch_buf[48]{};
+#if defined(STRATA_USE_HIP)
+        arch_s = has_dp ? dp.gcnArchName : "gfx?";
+        if (std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF") && std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF")[0] == '1') {
+            path_s = "RDNA2 Q8 sdot4-tiled (forced)";
+        } else if (std::strncmp(arch_s, "gfx12", 5) == 0) {
+            path_s = "RDNA4 WMMA";
+        } else if (std::strncmp(arch_s, "gfx11", 5) == 0) {
+            path_s = "RDNA3/3.5 WMMA";
+        } else if (std::strncmp(arch_s, "gfx103", 6) == 0) {
+            path_s = "RDNA2 Q8 sdot4-tiled";
+        } else {
+            path_s = "HIP fallback";
+        }
+#else
+        if (has_dp) std::snprintf(arch_buf, sizeof(arch_buf), "sm_%d%d", dp.major, dp.minor);
+        else std::snprintf(arch_buf, sizeof(arch_buf), "sm_?");
+        arch_s = arch_buf;
+#endif
+        const double tot_gib = has_dp ? static_cast<double>(dp.totalGlobalMem) / 1073741824.0 : 0.0;
+        const char* kv_s = (o.kv_format == 1) ? "int8" : (o.kv_format == 2) ? "fp8" : (o.kv_format == 3) ? "k8v4" :
+                           (o.kv_format == 4) ? "q4_0" : (o.kv_format == 5) ? "seal4" : (o.kv_format == 6) ? "seal2" : "fp16";
+        std::printf("[OctaQuanta ODCE8] dev=%d '%s' (%s, %.1f GiB) | path=%s | chunk=%d | kv=%s | tiered_head=%s, hot_cache=%s (bits=%d), act_q8=%s, mtp_q4_default=%s (override any with =0). Guide: AGENT_SETUP.md\n",
+                    o.device, has_dp ? dp.name : "unknown", arch_s, tot_gib, path_s, o.max_tokens, kv_s,
+                    model.head_tiered ? "on" : "off",
+                    model.d_odce8_hot_gu ? "on" : "off",
+                    model.odce8_hot_bits,
+                    (!std::getenv("STRATA_ODCE8_ACT_Q8") || std::getenv("STRATA_ODCE8_ACT_Q8")[0] != '0') ? "on" : "off",
+                    (!o.mtp.empty() && (!std::getenv("STRATA_Q4_MTP_HEAD_Q4") || std::getenv("STRATA_Q4_MTP_HEAD_Q4")[0] != '0')) ? "on" : "off");
+        if (model.experts_host > 0) {
+            std::printf("[OctaQuanta Tip] %d experts spilled to host RAM. For full-VRAM speed, try --kv k8v4 / --kv q4_0, smaller --max-ctx, --gpu2 <dev>, or a 11.9-13.9 GB v5 variant.\n", model.experts_host);
+        }
+        if (o.ple_io == "auto" && o.max_ctx >= 32768) {
+            std::printf("[OctaQuanta Tip] For instant startup on long context, add --ple-io mmap.\n");
+        }
+    };
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         ElasticOptions eopt;
@@ -751,6 +827,7 @@ int main(int argc, char** argv) {
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(eopt.floor_bytes, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        print_odce8_banner();
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
@@ -768,42 +845,7 @@ int main(int argc, char** argv) {
         if (!model.build_odce8_hot_cache(plan.order, odce8_hot_cache_margin(reserve, freeb, false), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
-        if (model.odce8_rht) {
-            cudaDeviceProp dp{};
-            const bool has_dp = (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess);
-            const char* arch_s = "unknown";
-            const char* path_s = "CUDA";
-            char arch_buf[48]{};
-#if defined(STRATA_USE_HIP)
-            arch_s = has_dp ? dp.gcnArchName : "gfx?";
-            if (std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF") && std::getenv("STRATA_ODCE8_FORCE_RDNA2_PF")[0] == '1') {
-                path_s = "RDNA2 Q8 sdot4-tiled (forced)";
-            } else if (std::strncmp(arch_s, "gfx12", 5) == 0) {
-                path_s = "RDNA4 WMMA";
-            } else if (std::strncmp(arch_s, "gfx11", 5) == 0) {
-                path_s = "RDNA3/3.5 WMMA";
-            } else if (std::strncmp(arch_s, "gfx103", 6) == 0) {
-                path_s = "RDNA2 Q8 sdot4-tiled";
-            } else {
-                path_s = "HIP fallback";
-            }
-#else
-            if (has_dp) std::snprintf(arch_buf, sizeof(arch_buf), "sm_%d%d", dp.major, dp.minor);
-            else std::snprintf(arch_buf, sizeof(arch_buf), "sm_?");
-            arch_s = arch_buf;
-#endif
-            const double tot_gib = has_dp ? static_cast<double>(dp.totalGlobalMem) / 1073741824.0 : 0.0;
-            std::printf("[OctaQuanta ODCE8] dev=%d '%s' (%s, %.1f GiB) | path=%s | chunk=%d | tiered_head=%s, hot_cache=%s (bits=%d), act_q8=%s, mtp_q4_default=%s (override any with =0). Guide: AGENT_SETUP.md\n",
-                        o.device, has_dp ? dp.name : "unknown", arch_s, tot_gib, path_s, o.max_tokens,
-                        model.head_tiered ? "on" : "off",
-                        model.d_odce8_hot_gu ? "on" : "off",
-                        model.odce8_hot_bits,
-                        (!std::getenv("STRATA_ODCE8_ACT_Q8") || std::getenv("STRATA_ODCE8_ACT_Q8")[0] != '0') ? "on" : "off",
-                        (!o.mtp.empty() && (!std::getenv("STRATA_Q4_MTP_HEAD_Q4") || std::getenv("STRATA_Q4_MTP_HEAD_Q4")[0] != '0')) ? "on" : "off");
-            if (model.experts_host > 0) {
-                std::printf("[OctaQuanta Tip] %d experts spilled to host RAM. For full-VRAM speed, use --gpu2 <dev>, STRATA_Q4_TRUNK_COMPACT=gdn_s4, or a 11.9-13.9 GB Tier 2 v5 variant.\n", model.experts_host);
-            }
-        }
+        print_odce8_banner();
     }
 
     GpuModel ep_model;

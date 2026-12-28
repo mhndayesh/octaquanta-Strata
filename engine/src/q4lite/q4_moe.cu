@@ -118,7 +118,7 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
 // launched only when STRATA_Q4_CONST_LUT (or STRATA_Q4_ARCH=1) asks for a constant table (lut_mode() != 0, the host side picks the instance).
 __constant__ uint32_t c_e8p_tab[512];
 __constant__ uint32_t c_trit_tab[512];
-__constant__ uint32_t c_e8p12_tab[512];
+alignas(16) __constant__ uint32_t c_e8p12_tab[512];
 __constant__ uint8_t  c_e8p12_par[256];
 alignas(16) __constant__ int8_t   c_qtip_lut[256];
 __device__ uint16_t g_qtip25_pair_lut[8192];
@@ -137,13 +137,12 @@ constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : ((C 
 template <int C, int L = 0>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
     if constexpr (C == 11) {
-        for (int i = tid; i < 512; i += nt) s_tab[i] = c_e8p12_tab[i];
+        for (int i = tid; i < 128; i += nt) reinterpret_cast<uint4*>(s_tab)[i] = reinterpret_cast<const uint4*>(c_e8p12_tab)[i];
         __syncthreads();
         return;
     }
     if constexpr (C == 12 || C == 13) {
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(c_qtip_lut);
-        for (int i = tid; i < 64; i += nt) s_tab[i] = src[i];
+        for (int i = tid; i < 16; i += nt) reinterpret_cast<uint4*>(s_tab)[i] = reinterpret_cast<const uint4*>(c_qtip_lut)[i];
         __syncthreads();
         return;
     }
@@ -359,7 +358,8 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
     for (int r = 0; r < RB; ++r)
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
-#pragma unroll kSbUnroll
+    constexpr int kEffUnroll = (C >= 11 && kSbUnroll > 2) ? 2 : kSbUnroll;
+#pragma unroll kEffUnroll
     for (int sb = 0; sb < nsb; ++sb) {
         uint32_t w0[RB], w1[RB];
         float eff[RB];

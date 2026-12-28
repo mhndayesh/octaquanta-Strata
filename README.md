@@ -60,6 +60,10 @@ Measured live with zero manual `STRATA_*` env vars (auto-enabled `tiered_head=32
 
 ![Strata-odce8 Speed Benchmarks](assets/benchmarks/bench_strata_speed.png)
 
+![Usable 8K and 16K Real-Context Benchmarks](assets/benchmarks/bench_context_8k_16k.png)
+
+> **T-026 Fixes & 8K/16K Verification:** Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`, override `--vram-reserve` / `STRATA_WIN_WDDM_RESERVE_MB=0`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` eliminate the `2 t/s` eviction cliff on `Fast-Mix`, `Mix`, and `QTIP-2.5` with zero manual flags. Also adds `!m_->odce8_rht` guards on `specmoeoff`/Blackwell `bw_verify_moe` and `alignas(16)` `uint4` LUT loads (`Tests A–N ALL PASS`, `Test K=0.000000e+00`). Full methodology, JSON & sanitized logs: [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
+
 ---
 
 ## Quickstart

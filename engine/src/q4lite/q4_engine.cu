@@ -1860,7 +1860,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             // Phase 2 PR 2.3 (STRATA_Q4_SPECMOEOFF=1):
             //   - N == 1 with experts_host > 0: CUDA-Graph-compatible mapped-host doorbell (GPU VRAM || CPU DDR5 cold experts)
             //   - N = 2..16 with experts_host > 0 (eager verify / decode): deduplicated multi-hit dma_stream staging + MoRE + CPU single-hit pool
-            if (specmoeoff::specmoeoff_on() && !ep1_ && m_->experts_host > 0 && !m_->stager && m_->d_vram_slab_ptrs &&
+            if (!m_->odce8_rht && specmoeoff::specmoeoff_on() && !ep1_ && m_->experts_host > 0 && !m_->stager && m_->d_vram_slab_ptrs &&
                 !I.batch && !I.seg && !opt.capture && !I.loop) {
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 const bool capturing = (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
@@ -1877,7 +1877,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
             }
 #if !defined(STRATA_USE_HIP)
-            if (!spec_off_done && I.win_mode && m_->experts_host == 0 && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
+            if (!m_->odce8_rht && !spec_off_done && I.win_mode && m_->experts_host == 0 && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
                 unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
                 unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
                 if (gu_mask == 0u) {
