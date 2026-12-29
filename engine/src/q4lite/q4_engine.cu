@@ -462,21 +462,14 @@ struct Q4Engine::Impl {
     };
     PleBgWorker ple_bg;
     int ple_bg_active = 0;   // 0=none, 1=current chunk (ple_rows -> ple_cur_slot), 2=next hint (pre_rows -> 1 - ple_cur_slot)
-    float* h_ple_f32[2] = {nullptr, nullptr};
-    std::vector<float> ple_f32_fb[2];
-    uint8_t* h_ple_raw[2] = {nullptr, nullptr};
+    std::vector<float> ple_f32_host[2];
+    std::vector<uint8_t> ple_raw_host[2];
     uint8_t* d_ple_raw = nullptr;
     bool ple_raw_mode = false;
     int ple_cur_slot = 0;
-    cudaEvent_t ev_ple_h2d_done[2] = {nullptr, nullptr};
-    bool ple_h2d_inflight[2] = {false, false};
-    float* ple_f32_buf(int slot) { return h_ple_f32[slot] ? h_ple_f32[slot] : ple_f32_fb[slot].data(); }
-    void wait_ple_slot_h2d(int slot) {
-        if (ple_h2d_inflight[slot] && ev_ple_h2d_done[slot]) {
-            (void)cudaEventSynchronize(ev_ple_h2d_done[slot]);
-            ple_h2d_inflight[slot] = false;
-        }
-    }
+    std::vector<float> ple_decode_host;
+    float* ple_f32_buf(int slot) { return ple_f32_host[slot].empty() ? nullptr : ple_f32_host[slot].data(); }
+    uint8_t* ple_raw_buf(int slot) { return ple_raw_host[slot].empty() ? nullptr : ple_raw_host[slot].data(); }
     void drain_ple_bg() {
         if (ple_bg_active == 0) return;
         std::string gerr;
@@ -719,18 +712,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         }
         if (!ok) return false;
         const size_t n_heads_ple = static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
-        const size_t ple_f32_bytes = M * pe * sizeof(float);
-        for (int bi = 0; bi < 2; ++bi) {
-            if (cudaEventCreateWithFlags(&I.ev_ple_h2d_done[bi], cudaEventDisableTiming) != cudaSuccess) {
-                (void)cudaGetLastError();
-                I.ev_ple_h2d_done[bi] = nullptr;
-            }
-            if (cudaMallocHost(reinterpret_cast<void**>(&I.h_ple_f32[bi]), ple_f32_bytes) != cudaSuccess) {
-                (void)cudaGetLastError();
-                I.h_ple_f32[bi] = nullptr;
-                I.ple_f32_fb[bi].resize(M * pe);
-            }
-        }
+        I.ple_decode_host.resize(std::min<size_t>(M, 32) * pe);
         I.ple_cur_slot = 0;
         I.ple_bg_active = 0;
         I.ple_raw_mode = false;
@@ -741,18 +723,18 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             n_heads_ple == static_cast<size_t>(strata::kernels::PLE_N_HEADS) &&
             (c.ple_dim % 32) == 0) {
             const size_t raw_bytes = M * n_heads_ple * static_cast<size_t>(strata::kernels::PLE_ROW_BYTES);
-            const bool rok = cudaMallocHost(reinterpret_cast<void**>(&I.h_ple_raw[0]), raw_bytes) == cudaSuccess &&
-                             cudaMallocHost(reinterpret_cast<void**>(&I.h_ple_raw[1]), raw_bytes) == cudaSuccess &&
-                             cudaMalloc(reinterpret_cast<void**>(&I.d_ple_raw), raw_bytes) == cudaSuccess;
-            if (rok) {
+            if (cudaMalloc(reinterpret_cast<void**>(&I.d_ple_raw), raw_bytes) == cudaSuccess) {
+                I.ple_raw_host[0].resize(raw_bytes);
+                I.ple_raw_host[1].resize(raw_bytes);
                 I.ple_raw_mode = true;
             } else {
                 (void)cudaGetLastError();
-                for (int bi = 0; bi < 2; ++bi) {
-                    if (I.h_ple_raw[bi]) { cudaFreeHost(I.h_ple_raw[bi]); I.h_ple_raw[bi] = nullptr; }
-                }
-                if (I.d_ple_raw) { cudaFree(I.d_ple_raw); I.d_ple_raw = nullptr; }
+                I.d_ple_raw = nullptr;
             }
+        }
+        if (!I.ple_raw_mode) {
+            I.ple_f32_host[0].resize(M * pe);
+            I.ple_f32_host[1].resize(M * pe);
         }
         I.ple_rows.resize(M * n_heads_ple);
         I.pre_rows.resize(I.ple_rows.size());
@@ -895,13 +877,11 @@ void Q4Engine::destroy() {
     I.pre_valid = false;
     I.ple_raw_mode = false;
     for (int bi = 0; bi < 2; ++bi) {
-        if (I.ev_ple_h2d_done[bi]) { cudaEventDestroy(I.ev_ple_h2d_done[bi]); I.ev_ple_h2d_done[bi] = nullptr; }
-        I.ple_h2d_inflight[bi] = false;
-        if (I.h_ple_f32[bi]) { cudaFreeHost(I.h_ple_f32[bi]); I.h_ple_f32[bi] = nullptr; }
-        I.ple_f32_fb[bi].clear();
-        if (I.h_ple_raw[bi]) { cudaFreeHost(I.h_ple_raw[bi]); I.h_ple_raw[bi] = nullptr; }
+        std::vector<float>().swap(I.ple_f32_host[bi]);
+        std::vector<uint8_t>().swap(I.ple_raw_host[bi]);
     }
     if (I.d_ple_raw) { cudaFree(I.d_ple_raw); I.d_ple_raw = nullptr; }
+    std::vector<float>().swap(I.ple_decode_host);
     if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
@@ -2273,15 +2253,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (I.ple_raw_mode) {
             const size_t n_heads = static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
             const size_t bytes = static_cast<size_t>(n_tok) * n_heads * static_cast<size_t>(strata::kernels::PLE_ROW_BYTES);
-            if (!cu_ok(cudaMemcpyAsync(I.d_ple_raw, I.h_ple_raw[slot], bytes, cudaMemcpyHostToDevice, st), "ple raw H2D", uerr)) return false;
+            if (!cu_ok(cudaMemcpyAsync(I.d_ple_raw, I.ple_raw_buf(slot), bytes, cudaMemcpyHostToDevice, st), "ple raw H2D", uerr)) return false;
             gpu::ple_q4_0_dequant(I.d_ple_raw, static_cast<int64_t>(n_tok) * static_cast<int64_t>(n_heads),
                                   strata::kernels::PLE_HEAD_DIM, strata::kernels::PLE_ROW_BYTES, I.ple_emb, st);
         } else {
             if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_f32_buf(slot), static_cast<size_t>(n_tok) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, st), "ple H2D", uerr)) return false;
-        }
-        if (I.ev_ple_h2d_done[slot]) {
-            (void)cudaEventRecord(I.ev_ple_h2d_done[slot], st);
-            I.ple_h2d_inflight[slot] = true;
         }
         return true;
     };
@@ -2293,14 +2269,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (n2 > 0 && n2 <= opt.max_tokens) {
             (void)cudaStreamQuery(st);
             const int nxt_slot = 1 - I.ple_cur_slot;
-            I.wait_ple_slot_h2d(nxt_slot);
             int32_t ctx[2] = {n_cur >= 2 ? ids_cur[n_cur - 2] : I.ple_ctx[1], ids_cur[n_cur - 1]};
             I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
             I.pre_ids = I.hint;
             I.pre_ctx[0] = ctx[0];
             I.pre_ctx[1] = ctx[1];
             I.pre_valid = false;
-            if (I.ple_bg.submit(I.ple, I.pre_rows.data(), static_cast<size_t>(n2), I.ple_raw_mode, I.h_ple_raw[nxt_slot], I.ple_f32_buf(nxt_slot))) {
+            if (I.ple_bg.submit(I.ple, I.pre_rows.data(), static_cast<size_t>(n2), I.ple_raw_mode, I.ple_raw_buf(nxt_slot), I.ple_f32_buf(nxt_slot))) {
                 I.ple_bg_active = 2;
             }
         }
@@ -2345,8 +2320,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else {
             I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
         }
-        I.wait_ple_slot_h2d(I.ple_cur_slot);
-        float* cur_f32 = I.ple_f32_buf(I.ple_cur_slot);
         if (I.halo == 2 && N <= 16 && m_->ple_seed_rows > 0 && I.d_ple_seed_idx) {
             const size_t n_heads = static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
             const size_t total_h = static_cast<size_t>(N) * n_heads;
@@ -2368,16 +2341,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (hits > 0) {
                 const int hd = m_->ple_seed_head_dim;
                 for (size_t i = 0; i < total_h; ++i)
-                    if (I.h_ple_seed_idx[i] < 0) I.ple->read_row(I.ple_rows[i], cur_f32 + i * static_cast<size_t>(hd));
-                if (!cu_ok(cudaMemcpyAsync(I.ple_emb, cur_f32, static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err) ||
+                    if (I.h_ple_seed_idx[i] < 0) I.ple->read_row(I.ple_rows[i], I.ple_decode_host.data() + i * static_cast<size_t>(hd));
+                if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_decode_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err) ||
                     !cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx.data(), total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
-                if (I.ev_ple_h2d_done[I.ple_cur_slot]) { (void)cudaEventRecord(I.ev_ple_h2d_done[I.ple_cur_slot], s); I.ple_h2d_inflight[I.ple_cur_slot] = true; }
                 k_halo_ple_seed_dequant<<<static_cast<unsigned>(total_h), static_cast<unsigned>(hd), 0, s>>>(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, hd, I.d_ple_seed_idx, I.ple_emb);
                 return;
             }
         }
+        if (N < 32 && static_cast<size_t>(N) * c.ple_dim <= I.ple_decode_host.size()) {
+            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_decode_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+            I.pre_valid = false;
+            if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_decode_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
+            return;
+        }
+        float* cur_f32 = I.ple_f32_buf(I.ple_cur_slot);
         const bool gok = I.ple_raw_mode
-            ? I.ple->gather_raw_q4_0(I.ple_rows.data(), static_cast<size_t>(N), I.h_ple_raw[I.ple_cur_slot], err)
+            ? I.ple->gather_raw_q4_0(I.ple_rows.data(), static_cast<size_t>(N), I.ple_raw_buf(I.ple_cur_slot), err)
             : I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), cur_f32, err);
         if (!gok) { err = "PLE gather: " + err; ok = false; return; }
         I.pre_valid = false;
@@ -2459,9 +2438,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             } else {
                 I.drain_ple_bg();
                 I.pre_valid = false;
-                I.wait_ple_slot_h2d(I.ple_cur_slot);
                 I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
-                if (I.ple_bg.submit(I.ple, I.ple_rows.data(), static_cast<size_t>(N), I.ple_raw_mode, I.h_ple_raw[I.ple_cur_slot], I.ple_f32_buf(I.ple_cur_slot))) {
+                if (I.ple_bg.submit(I.ple, I.ple_rows.data(), static_cast<size_t>(N), I.ple_raw_mode, I.ple_raw_buf(I.ple_cur_slot), I.ple_f32_buf(I.ple_cur_slot))) {
                     I.ple_bg_active = 1;
                     ple_cur_deferred = true;
                     ple_deferred_slot = I.ple_cur_slot;
@@ -2885,11 +2863,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (ple_spec_active) {
                     if (!I.spec_off.ple_collect_upload_dequant(I.ple, I.ple_emb, 1, c.ple_dim, s, err)) return false;
                 } else {
-                    I.wait_ple_slot_h2d(I.ple_cur_slot);
-                    float* cur_f32 = I.ple_f32_buf(I.ple_cur_slot);
-                    if (!I.ple->collect(cur_f32, err)) { err = "PLE collect: " + err; return false; }
-                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, cur_f32, static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
-                    if (I.ev_ple_h2d_done[I.ple_cur_slot]) { (void)cudaEventRecord(I.ev_ple_h2d_done[I.ple_cur_slot], s); I.ple_h2d_inflight[I.ple_cur_slot] = true; }
+                    if (!I.ple->collect(I.ple_decode_host.data(), err)) { err = "PLE collect: " + err; return false; }
+                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_decode_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
                 }
                 g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
                 ple_collected = true;
@@ -3119,10 +3094,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     I.ple_cur_slot = ple_deferred_slot;
                     I.pre_valid = false;
                 } else if (was_kind == 2) {
-                    I.wait_ple_slot_h2d(I.ple_cur_slot);
                     I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
                     const bool gok = I.ple_raw_mode
-                        ? I.ple->gather_raw_q4_0(I.ple_rows.data(), static_cast<size_t>(N), I.h_ple_raw[I.ple_cur_slot], err)
+                        ? I.ple->gather_raw_q4_0(I.ple_rows.data(), static_cast<size_t>(N), I.ple_raw_buf(I.ple_cur_slot), err)
                         : I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_f32_buf(I.ple_cur_slot), err);
                     if (!gok) { err = "PLE gather: " + err; return false; }
                     I.pre_valid = false;
@@ -3245,12 +3219,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const int n2 = static_cast<int>(I.hint.size());
             if (n2 <= opt.max_tokens && I.ple_bg_active == 0) {
                 const int nxt_slot = 1 - I.ple_cur_slot;
-                I.wait_ple_slot_h2d(nxt_slot);
                 int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
                 I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
                 std::string gerr;
                 I.pre_valid = I.ple_raw_mode
-                    ? I.ple->gather_raw_q4_0(I.pre_rows.data(), static_cast<size_t>(n2), I.h_ple_raw[nxt_slot], gerr)
+                    ? I.ple->gather_raw_q4_0(I.pre_rows.data(), static_cast<size_t>(n2), I.ple_raw_buf(nxt_slot), gerr)
                     : I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.ple_f32_buf(nxt_slot), gerr);
                 I.pre_ids = I.hint;
                 I.pre_ctx[0] = ctx[0];
@@ -3271,12 +3244,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const int n2 = static_cast<int>(I.hint.size());
         if (n2 <= opt.max_tokens && I.ple_bg_active == 0) {
             const int nxt_slot = 1 - I.ple_cur_slot;
-            I.wait_ple_slot_h2d(nxt_slot);
             int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
             I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
             std::string gerr;
             I.pre_valid = I.ple_raw_mode
-                ? I.ple->gather_raw_q4_0(I.pre_rows.data(), static_cast<size_t>(n2), I.h_ple_raw[nxt_slot], gerr)
+                ? I.ple->gather_raw_q4_0(I.pre_rows.data(), static_cast<size_t>(n2), I.ple_raw_buf(nxt_slot), gerr)
                 : I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.ple_f32_buf(nxt_slot), gerr);
             I.pre_ids = I.hint;
             I.pre_ctx[0] = ctx[0];
