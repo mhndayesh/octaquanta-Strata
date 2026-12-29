@@ -3209,7 +3209,7 @@ static bool tc8_ensure_x(GroupWork& w, size_t elems) {
 
 bool grouped_tc_gu_odce8_rht(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
                              int P, int top_k, int D, int I, const float* x_in, const int8_t* signs, float* gu, unsigned code_mask, cudaStream_t s) {
-    if (w.tn == 0 || g_pf_i8_moe <= 0) return false;
+    if (w.tn == 0 || g_pf_i8_moe <= 0 || !signs || D < 128 || (D & (D - 1)) != 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (!tc8_available(dev)) return false;
@@ -3227,7 +3227,7 @@ bool grouped_tc_gu_odce8_rht(GroupWork& w, const uint8_t* sec4, const ExpertDesc
 
 bool grouped_tc_dn_odce8_act(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
                              int P, int top_k, int D, int I, const float* gu_in, const int8_t* signs, float* ye, unsigned code_mask, cudaStream_t s) {
-    if (w.tn == 0 || g_pf_i8_moe <= 0) return false;
+    if (w.tn == 0 || g_pf_i8_moe <= 0 || !signs || I < 128 || (I & (I - 1)) != 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (!tc8_available(dev)) return false;

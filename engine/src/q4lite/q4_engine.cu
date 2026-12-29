@@ -1403,7 +1403,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) &&
             (N == 1 || !gpu::rdna23_exact_enabled())) {   // EXACT: N = 2..16 run the switch-off path's unfused chain (hc_norm, fwht128, gemv_dense, hc_down_act, hc_mix): this fused read's arithmetic differs there (mixed input x, RX 7900 XT, N = 3); N = 1 is the switch-off path's own kernel family
             gpu::hc_read_fused_f_rdna23(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if ((I.halo == 2 || (is_gfx12_hc && r4_hc_pf && gpu::g_pf_i8_dense > 0)) && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if ((I.halo == 2 || (is_gfx12_hc && r4_hc_pf && gpu::g_pf_i8_dense == 1)) && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
             gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st,
                                       hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep)) {
@@ -2167,6 +2167,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         bool ple_kv_fused = false;
 #if defined(STRATA_USE_HIP)
         if (N >= 16 && gpu::g_pf_i8_dense > 0 && (c.ple_dim & 255) == 0 &&
+            Ly.ple.key.cols == c.ple_dim && Ly.ple.value.cols == c.ple_dim &&
             (Ly.ple.key.code == 4 || Ly.ple.key.code == 5 || Ly.ple.key.code == 6 || Ly.ple.key.code == 8) &&
             (Ly.ple.value.code == 4 || Ly.ple.value.code == 5 || Ly.ple.value.code == 6 || Ly.ple.value.code == 8)) {
             if (gpu::dense_gemm_fwht(Ly.ple.key.p, Ly.ple.key.code, Ly.ple.key.rows, Ly.ple.key.cols, Ly.ple.key.qp, Ly.ple.key.ep, I.ple_emb, N, I.ple_key, HD, st)) {
