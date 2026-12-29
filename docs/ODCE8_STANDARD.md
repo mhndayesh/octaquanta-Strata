@@ -54,7 +54,7 @@ All Tier 2 (`v5`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–N `ALL PASS`, `0.000000e+00` diff, `14/14` MTP parity, up to `193.4 t/s` MTP / `174.9 t/s` @ 16K 1× GPU; `188.0 t/s` Ultra 2× GPU) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–S `ALL PASS`, `0.000000e+00` diff, `14/14` MTP parity, up to **`5,174 pp512` / `196.9 t/s` MTP / `176.7 t/s` @ 16K** 1× GPU; `191.9 t/s` Ultra 2× GPU) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
 | **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
 | **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
@@ -134,7 +134,7 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ---
 
-## 5. Verified Benchmark Reference (RX 9070 XT, `T-026` / `v0.3.0`, Auto-Enabled Defaults)
+## 5. Verified Benchmark Reference (RX 9070 XT, `T-029` / `v0.4.1`, Auto-Enabled Defaults)
 
 ![Qwen4-35B-A3B Quality vs Size](../assets/benchmarks/bench_quality_vs_size.png)
 
@@ -142,15 +142,15 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 
 ![Usable 8K and 16K Real-Context Benchmarks](../assets/benchmarks/bench_context_8k_16k.png)
 
-Canonical all-7 benchmark & 3K/8K/16K context audit (`OctaQuanta/audits/t026_tuning_fa_kv4_all7.json`, `OctaQuanta/audits/t026_logs/README.md`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`; **`105/105` memo checks passed, `0` echoes, `0` loops**):
-- **`qwen4_v5_e8p12`** (`11.86 GB`, 1×): `104.0` plain / **`193.4 t/s`** MTP / `174.1` @ 8K / **`174.9` @ 16K** (`q4_0`) | WT2 PPL `7.4808` (`q4_0`).
-- **`qwen4_v5_fast_mix`** (`13.71 GB`, 1×): `100.1` plain / **`190.0 t/s`** MTP (`q4_0`) / `152.8` @ 8K / **`156.3` @ 16K** | WT2 PPL `7.3622` (`q8v4`).
-- **`qwen4_v5_mix_e8p12_qtip30`** (`13.71 GB`, 1×): `98.0` plain / `139.9` MTP / `154.2` @ 8K / `141.0` @ 16K | WT2 PPL `7.3119` (`q8v4`).
-- **`qwen4_v5_qtip25`** (`13.88 GB`, 1×): `94.0` plain / `153.2` MTP / `120.7` @ 8K / `112.5` @ 16K | WT2 PPL `7.2809` (`q8_0`).
-- **`qwen4_v5_qtip30`** (`15.89 GB`, 1× spill): `41.4` plain / `44.2–45.0` @ 8K/16K | WT2 PPL **`7.1815`** (`q8v4`, **beats FP8**).
-- **`qwen4_v5_ultra_lite`** (`17.47 GB`, 2×): `76.1` plain / **`184.5 t/s`** `--spec 3` / `130.2` @ 8K / `126.8` @ 16K | WT2 PPL `7.2256`.
-- **`qwen4_v5_ultra`** (`19.92 GB`, 2×): `90.3` plain / **`188.0 t/s`** `--spec 3` / `135.5` @ 8K / `133.6` @ 16K | WT2 PPL **`7.1689`** (`q8_0`, **beats FP8**).
-- **MTP parity fix (`T-026`):** `hc_read_fused_fn` enabled for ODCE8 verify windows (`I.spec_verify` included) — `14/14` (`2/2 IDENTICAL`, `rc=0`) on `filler_parity_128.ids` with `STRATA_ODCE8_ACT_Q8=1` ON.
+Canonical all-7 benchmark & 3K/8K/16K context audit (`OctaQuanta/audits/t029_all7_strata_prefill.json`, `OctaQuanta/audits/t026_tuning_fa_kv4_all7.json`, `OctaQuanta/audits/t026_logs/README.md`, zero manual `STRATA_*` env vars; Official FP8 WT2 PPL baseline: `7.2061`; **`105/105` memo checks passed, `0` echoes, `0` loops**):
+- **`qwen4_v5_e8p12`** (`11.86 GB`, 1×): `4,412` plain `pp512` / `103.5` plain / **`5,174 pp512`** MTP `int8` / **`196.9 t/s`** MTP `fp8` / **`3,963` 8K pf** / `179.1` @ 8K / **`176.7` @ 16K** (`auto_16k`) | WT2 PPL `7.4808` (`q4_0`).
+- **`qwen4_v5_fast_mix`** (`13.71 GB`, 1×): **`4,821` plain `pp512`** / `101.0` plain / **`166.7 t/s`** MTP (`q4_0`) / `2,457` 8K pf / `140.0` @ 8K / **`143.0` @ 16K** | WT2 PPL `7.3622` (`q8v4`).
+- **`qwen4_v5_mix_e8p12_qtip30`** (`13.71 GB`, 1×): **`4,479` plain `pp512`** / `100.0` plain / **`153.1 t/s`** MTP (`q4_0`) / `2,395` 8K pf / `136.8` @ 8K / `122.7` @ 16K | WT2 PPL `7.3119` (`q8v4`).
+- **`qwen4_v5_qtip25`** (`13.88 GB`, 1×): **`4,203` plain `pp512`** / `96.5` plain / `127.0` MTP (`q4_0`) / `112.4` @ 8K / `110.6` @ 16K | WT2 PPL `7.2809` (`q8_0`).
+- **`qwen4_v5_qtip30`** (`15.89 GB`, 1× spill): `140.3 pp512` / `41.9` plain / `40.5–43.8` @ 8K/16K (2× GPU recommended) | WT2 PPL **`7.1815`** (`q8v4`, **beats FP8**).
+- **`qwen4_v5_ultra_lite`** (`17.47 GB`, 2×): **`4,354` plain `pp512`** / **`93.5` plain** / **`189.4 t/s`** `--spec 3` (`k8v4`) / `2,369` 8K pf / `127.5` @ 8K / **`130.3` @ 16K** (`int8`) | WT2 PPL `7.2256`.
+- **`qwen4_v5_ultra`** (`19.92 GB`, 2×): **`4,240` plain `pp512`** / `92.4` plain / **`3,028 pp512`** & **`191.9 t/s`** `--spec 3` (`auto_16k`) / `136.4` @ 8K (`int8`) / **`143.9` @ 16K** (`auto_16k`) | WT2 PPL **`7.1689`** (`q8_0`, **beats FP8**).
+- **Prefill, KV & parity fixes (`T-029` / `T-026`):** RDNA4 fast prefill defaults (`STRATA_Q4_PF_I8=2`, `gdn_wmma_scan_y16`, fused `k_odce8_{rht,moe_act}_split_i8`), signed `block_q4_0.d` `fabsf(...)` fix in `qsa_prompt_attn.cu`, CodeRabbit hardening (`9d0f938`), and `hc_read_fused_fn` verify parity (`14/14`, `2/2 IDENTICAL`).
 
 ---
 
