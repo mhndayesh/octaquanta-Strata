@@ -1734,7 +1734,9 @@ void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_d
 }
 
 bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
-                          float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s) {
+                          float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s,
+                          const int8_t* down_qp, const float* down_ep,
+                          const int8_t* up_qp, const float* up_ep) {
 #if defined(STRATA_USE_HIP)
     if (hc != 4 || D != 2048 || rank != 256 || N < 128 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
     auto al256 = [](size_t v) { return (v + 255) & ~size_t(255); };
@@ -1761,29 +1763,44 @@ bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_
     k_hc_norm_rot_i8_inj_pf<<<dim3(4, N), 256, 0, s>>>(h, norm_w, w_inj, hc, D, eps, rot_i8, rot_xs, rstd, w_inj ? inj_part : nullptr);
     if (w_inj) k_hc_inj_sum_pf<<<(N * 4 + 255) / 256, 256, 0, s>>>(inj_part, N, raw);
 
-    // Pass 2: hc_down [256, 8192] 1-slice INT8 WMMA directly from rot_i8
+    // Pass 2: hc_down [256, 8192] 1-slice INT8 WMMA directly from rot_i8 (skip decode when packed qp/ep exist)
     const int nsb_dn = 8192 >> 8;
-    k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(rank) * nsb_dn * 32 + 255) / 256), 256, 0, s>>>(w_down, rank, nsb_dn, wq, we);
+    const int8_t* dn_q = wq;
+    const float*  dn_e = we;
+    if (down_qp && down_ep) {
+        dn_q = down_qp;
+        dn_e = down_ep;
+    } else {
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(rank) * nsb_dn * 32 + 255) / 256), 256, 0, s>>>(w_down, rank, nsb_dn, wq, we);
+    }
     const int gy = (N + 63) / 64;
     const int nz = (gy * 2 < 128) ? 2 : 1;
     if (nz > 1) {
         const size_t zstride = n * static_cast<size_t>(rank);
-        k_hc_down_wmma_pf<4><<<dim3(2, gy, nz), 128, 0, s>>>(wq, we, rank, 8192, N, rot_i8, rot_xs, split_part, rank, zstride);
+        k_hc_down_wmma_pf<4><<<dim3(2, gy, nz), 128, 0, s>>>(dn_q, dn_e, rank, 8192, N, rot_i8, rot_xs, split_part, rank, zstride);
         k_hc_sum_z_pf<<<static_cast<unsigned>((zstride + 255) / 256), 256, 0, s>>>(split_part, nz, zstride, N, rank, t);
     } else {
-        k_hc_down_wmma_pf<4><<<dim3(2, gy, 1), 128, 0, s>>>(wq, we, rank, 8192, N, rot_i8, rot_xs, t, rank, 0);
+        k_hc_down_wmma_pf<4><<<dim3(2, gy, 1), 128, 0, s>>>(dn_q, dn_e, rank, 8192, N, rot_i8, rot_xs, t, rank, 0);
     }
 
     // Pass 3: silu(t / 4) + fwht128 + 1-slice int8 quant -> trot_i8 [N, 256]
     k_hc_down_act_rot_i8_pf<<<N, 64, 0, s>>>(t, 0.25f, trot_i8, trot_xs);
 
     // Pass 4: hc_up [8192, 256] 1-slice INT8 WMMA fused with sigmoid * h * rstd * (1 + norm_w) + branch mean -> x [N, 2048]
-    k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(hc * D) * 32 + 255) / 256), 256, 0, s>>>(w_up, hc * D, 1, wq, we);
-    k_hc_up_mix_wmma_pf<4><<<dim3(D / 64, gy), 128, 0, s>>>(wq, we, trot_i8, trot_xs, h, norm_w, rstd, D, N, x);
+    const int8_t* up_q = wq;
+    const float*  up_e = we;
+    if (up_qp && up_ep) {
+        up_q = up_qp;
+        up_e = up_ep;
+    } else {
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(hc * D) * 32 + 255) / 256), 256, 0, s>>>(w_up, hc * D, 1, wq, we);
+    }
+    k_hc_up_mix_wmma_pf<4><<<dim3(D / 64, gy), 128, 0, s>>>(up_q, up_e, trot_i8, trot_xs, h, norm_w, rstd, D, N, x);
     return true;
 #else
     (void)h; (void)norm_w; (void)w_down; (void)w_up; (void)w_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N;
     (void)rot_scratch; (void)u_scratch; (void)t; (void)trot_scratch; (void)raw; (void)x; (void)s;
+    (void)down_qp; (void)down_ep; (void)up_qp; (void)up_ep;
     return false;
 #endif
 }

@@ -78,7 +78,21 @@ K::QsaShapes qshapes(const AttnShape& s) {
 // (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
 // with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
 int attn_batch_of(int max_n) {
-    if (!halo_q4_on()) return 32;
+    if (!halo_q4_on()) {
+#if defined(STRATA_USE_HIP)
+        static const int want = [] {
+            const char* e = std::getenv("STRATA_Q4_ATTN_BATCH");
+            return e && e[0] ? std::max(32, std::min(512, std::atoi(e))) : 128;
+        }();
+        int dev = 0;
+        cudaDeviceProp dp{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&dp, dev) == cudaSuccess &&
+            (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            return std::max(32, std::min(want, max_n));
+        }
+#endif
+        return 32;
+    }
     const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
     return std::max(32, std::min(want, max_n));
 }

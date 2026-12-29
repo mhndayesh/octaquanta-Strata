@@ -57,6 +57,14 @@ public:
         slot_ = 0;
         base_ = 0;
         use_halo_ = halo_q4_on(opt.device);
+#if defined(STRATA_USE_HIP)
+        {
+            cudaDeviceProp dp{};
+            static const bool r4_pf = [] { const char* v = std::getenv("STRATA_Q4_RDNA4_PF"); return v == nullptr || std::atoi(v) != 0; }();
+            use_rdna4_pf_ = r4_pf && cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess &&
+                            std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+        }
+#endif
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
@@ -682,7 +690,9 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool qkv_ok = W.qkv.code == 4 || W.qkv.code == 5 || W.qkv.code == 6 || W.qkv.code == 8;
+        const bool reuse_n = (use_halo_ || use_rdna4_pf_) && qkv_ok && N >= 16 && gpu::g_pf_i8_dense > 0 &&
+                             gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         bool gdn_in_fused = false;
         if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
             gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
@@ -740,7 +750,9 @@ public:
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool q_ok = W.q.code == 4 || W.q.code == 5 || W.q.code == 6 || W.q.code == 8;
+        const bool reuse_n = (use_halo_ || use_rdna4_pf_) && q_ok && N >= 16 && gpu::g_pf_i8_dense > 0 &&
+                             gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         if (!(reuse_n && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
             gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
         if (!(reuse_n && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
@@ -1208,7 +1220,7 @@ private:
     int32_t* d_bslot_ = nullptr;
     int32_t* d_bpos_ = nullptr;
     bool verify_mode_ = false, global_ = false;
-    bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
+    bool use_halo_ = false, use_rdna4_pf_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
     StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;

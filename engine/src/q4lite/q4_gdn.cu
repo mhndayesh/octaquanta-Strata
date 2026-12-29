@@ -745,10 +745,19 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     y16_out = nullptr;
 #if defined(STRATA_USE_HIP)
     static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
+    static const bool r4_h16_on = [] { const char* v = std::getenv("STRATA_Q4_RDNA4_GDN_H16"); return v == nullptr || std::atoi(v) != 0; }();
     static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
-    if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
+    if (!tc_scan || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
     if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
     if (!shape_ok(s, err)) return false;
+    int cur_dev = 0;
+    cudaDeviceProp dp{};
+    const bool is_gfx12 = (cudaGetDevice(&cur_dev) == cudaSuccess &&
+                           cudaGetDeviceProperties(&dp, cur_dev) == cudaSuccess &&
+                           std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
+    const bool use_r4 = is_gfx12 && r4_h16_on;
+    const bool use_halo = h16_on && halo_q4_fast();
+    if (!use_r4 && !use_halo) return false;
     float* state_f32 = st.S;
     const size_t n_state = (size_t) s.hv * s.S * s.S;
     if (st.S_bf16) {
@@ -759,18 +768,27 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     constexpr int kHK = 16, kHV = 32, kC = 8192;
     const int qk_heads = 2 * kHK;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
-    _Float16* h16 = reinterpret_cast<_Float16*>(sc.h);
-    halo_gdn::k_halo_gdn_conv_l2_h16<<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
-        st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
-    conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
-    unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
-    _Float16* tp = reinterpret_cast<_Float16*>(base);
-    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
-    const int64_t nch = N / halo_gdn::kGwCk;
-    halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
-        h16, sc.gate, sc.beta, tp, N);
-    halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
-        state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16, N, static_cast<int64_t>(kHV * S));
+    const uint16_t* y16 = nullptr;
+    if (use_r4) {
+        if (!gdn_wmma_scan_y16(state_f32, st.hist, qkv, w.conv, sc.gate, sc.beta, z, w.norm, kEps, sc.h, sc.oc, N, y16, stream)) {
+            return false;
+        }
+        conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
+    } else {
+        _Float16* h16 = reinterpret_cast<_Float16*>(sc.h);
+        halo_gdn::k_halo_gdn_conv_l2_h16<<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
+            st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
+        conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
+        unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
+        _Float16* tp = reinterpret_cast<_Float16*>(base);
+        uint16_t* y16_w = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
+        const int64_t nch = N / halo_gdn::kGwCk;
+        halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
+            h16, sc.gate, sc.beta, tp, N);
+        halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
+            state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16_w, N, static_cast<int64_t>(kHV * S));
+        y16 = y16_w;
+    }
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }

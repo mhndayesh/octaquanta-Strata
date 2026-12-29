@@ -425,30 +425,29 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             const float eown[2] = {Dh[0] * div255(blk[0][2 + g]) * kHalfScale, Dh[1] * div255(blk[1][2 + g]) * kHalfScale};
+            float eff[2][8];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(eown[t], srow[i]);
             iu8frag_t af[2][4];
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) af[t][j] = dirx_afrag<C, L>(blk[t], g, h, j, s_tab);
-            float is[NQ];
+            // q outside sl: keeps only cg0/cg1 (16 VGPRs) live instead of cg[2][NQ] (64 VGPRs at NQ=4)
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) is[q] = xsr[q][gi];
-            iacc_t cg[2][NQ];
+            for (int q = 0; q < NQ; ++q) {
+                if (q < ntv) {
+                    const float isq = xsr[q][gi];
+                    iacc_t cg0 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc_t cg1 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-            for (int t = 0; t < 2; ++t)
-#pragma unroll
-                for (int q = 0; q < NQ; ++q) cg[t][q] = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-            for (int sl = 0; sl < NS; ++sl) {
-                if (sl == 1) {
-#pragma unroll
-                    for (int t = 0; t < 2; ++t)
-#pragma unroll
-                        for (int q = 0; q < NQ; ++q) cg[t][q] = cg[t][q] * 254;
-                }
-#pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    if (q < ntv) {
+                    for (int sl = 0; sl < NS; ++sl) {
+                        if (sl == 1) {
+                            cg0 = cg0 * 254;
+                            cg1 = cg1 * 254;
+                        }
                         uint4 vb[kDirNV];
                         const int8_t* bp = (sl == 0 ? b1p[q] : b2p[q]) + gi * 64;
 #pragma unroll
@@ -456,21 +455,16 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const iu8frag_t b = dir_frag(vb, j);
-#pragma unroll
-                            for (int t = 0; t < 2; ++t) cg[t][q] = wmma_iu8(af[t][j], b, cg[t][q]);
+                            cg0 = wmma_iu8(af[0][j], b, cg0);
+                            cg1 = wmma_iu8(af[1][j], b, cg1);
                         }
                     }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        tot[0][q][i] += (eff[0][i] * isq) * static_cast<float>(cg0[i]);
+                        tot[1][q][i] += (eff[1][i] * isq) * static_cast<float>(cg1[i]);
+                    }
                 }
-            }
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                float eff[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) eff[i] = __shfl(eown[t], srow[i]);
-#pragma unroll
-                for (int q = 0; q < NQ; ++q)
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) tot[t][q][i] += (eff[i] * is[q]) * static_cast<float>(cg[t][q][i]);
             }
         }
     }
