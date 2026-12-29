@@ -878,12 +878,48 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
                 uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                const size_t beat_step = std::max<size_t>(1, kWin / use_thr);
+                for (size_t i = lo; i < hi; ++i) {
+                    ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                    if (tid == 0 && (i - lo + 1) % beat_step == 0) strata::core::progress_beat();
+                }
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
             work(0u);
             for (auto& th : workers) th.join();
+            strata::core::progress_beat();
+            impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+            return true;
+        }
+        if (n <= 16384u) {
+            for (size_t h0 = 0; h0 < n; h0 += kWin) hint(h0, std::min(n, h0 + kWin));
+            const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+            if (use_thr <= 1u) {
+                uint64_t ok = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                    if ((i + 1) % kWin == 0) strata::core::progress_beat();
+                }
+                valid_rows.fetch_add(ok, std::memory_order_relaxed);
+            } else {
+                std::vector<std::thread> workers;
+                workers.reserve(use_thr - 1u);
+                const size_t beat_step = std::max<size_t>(1, kWin / use_thr);
+                auto work = [&](unsigned tid) {
+                    const size_t lo = (n * tid) / use_thr;
+                    const size_t hi = (n * (tid + 1u)) / use_thr;
+                    uint64_t ok = 0;
+                    for (size_t i = lo; i < hi; ++i) {
+                        ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                        if (tid == 0 && (i - lo + 1) % beat_step == 0) strata::core::progress_beat();
+                    }
+                    valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                };
+                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                work(0u);
+                for (auto& th : workers) th.join();
+            }
             strata::core::progress_beat();
             impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
             return true;
@@ -966,6 +1002,121 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
         } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+    return true;
+}
+
+bool PleTable::is_q4_0() const {
+    return impl_ && impl_->fmt && impl_->fmt->id == PleFormat::Q4_0 && impl_->rb == PLE_ROW_BYTES;
+}
+
+bool PleTable::gather_raw_q4_0(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (n_tokens == 0) return true;
+    if (!rows || !out) { err = "PleTable::gather_raw_q4_0: null buffer"; return false; }
+    if (impl_->pending) { err = "PleTable::gather_raw_q4_0 while a token is in flight"; return false; }
+    if (!is_q4_0()) { err = "PleTable::gather_raw_q4_0: table is not Q4_0"; return false; }
+    auto fill_zero_q4_0 = [](uint8_t* o) {
+        // Scale +0.0f (0x0000) and nibble 8 ((8 - 8) * +0.0f = +0.0f) matches read_row / gather_batch bit-for-bit.
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            uint8_t* blk = o + (size_t) b * 18;
+            std::memset(blk, 0, 2);
+            std::memset(blk + 2, 0x88, 16);
+        }
+    };
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        wait_prefetches();
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) fill_zero_q4_0(out + i * PLE_ROW_BYTES);
+        }
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
+    if (impl_->data == nullptr) { err = "PleTable::gather_raw_q4_0: table not mapped"; return false; }
+    wait_prefetches();
+    constexpr size_t kWin = 4096;
+    auto hint = [&](size_t a, size_t b) {
+        if (!g_ple_prefetch || impl_->locked || impl_->faulted) return;
+#if defined(_WIN32)
+        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+        ULONG_PTR k = 0;
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            ranges[k].NumberOfBytes = PLE_ROW_BYTES;
+            ++k;
+        }
+        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+#else
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + PLE_ROW_BYTES - p0), MADV_WILLNEED);
+        }
+#endif
+    };
+    const size_t upfront_end = std::min(n, (size_t) 16384);
+    for (size_t h0 = 0; h0 < upfront_end; h0 += kWin) hint(h0, std::min(upfront_end, h0 + kWin));
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    const unsigned use_thr = (n >= 2048 && max_thr > 1u)
+        ? std::min<unsigned>(std::min<unsigned>(8u, max_thr), (unsigned) ((n + 255) / 256))
+        : 1u;
+    uint64_t valid_rows = 0;
+    if (use_thr > 1u) {
+        std::atomic<uint64_t> valid_atom{0};
+        std::vector<std::thread> workers;
+        workers.reserve(use_thr - 1u);
+        auto work = [&](unsigned tid) {
+            const size_t lo = (n * tid) / use_thr;
+            const size_t hi = (n * (tid + 1u)) / use_thr;
+            uint64_t ok = 0;
+            const size_t beat_step = std::max<size_t>(1, kWin / use_thr);
+            for (size_t i = lo; i < hi; ++i) {
+                uint8_t* dst = out + i * PLE_ROW_BYTES;
+                const uint32_t r = rows[i];
+                if (r >= n_rows) {
+                    fill_zero_q4_0(dst);
+                } else {
+                    std::memcpy(dst, data + (size_t) r * PLE_ROW_BYTES, PLE_ROW_BYTES);
+                    ++ok;
+                }
+                if (tid == 0 && (i - lo + 1) % beat_step == 0) strata::core::progress_beat();
+            }
+            valid_atom.fetch_add(ok, std::memory_order_relaxed);
+        };
+        if (n > upfront_end) {
+            for (size_t h0 = upfront_end; h0 < n; h0 += kWin) hint(h0, std::min(n, h0 + kWin));
+        }
+        for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+        work(0u);
+        for (auto& th : workers) th.join();
+        valid_rows = valid_atom.load(std::memory_order_relaxed);
+    } else {
+        const size_t pf = n >= 64 ? 16 : 4;
+        for (size_t i = 0; i < n; ++i) {
+            if (i >= upfront_end && (i - upfront_end) % kWin == 0) hint(i, std::min(n, i + kWin));
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + pf < n && rows[i + pf] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + pf] * PLE_ROW_BYTES, 0, 0);
+#endif
+            uint8_t* dst = out + i * PLE_ROW_BYTES;
+            const uint32_t r = rows[i];
+            if (r >= n_rows) {
+                fill_zero_q4_0(dst);
+            } else {
+                std::memcpy(dst, data + (size_t) r * PLE_ROW_BYTES, PLE_ROW_BYTES);
+                ++valid_rows;
+            }
+            if ((i + 1) % kWin == 0) strata::core::progress_beat();
+        }
+    }
+    strata::core::progress_beat();
+    impl_->bytes_read += valid_rows * (uint64_t) PLE_ROW_BYTES;
     return true;
 }
 

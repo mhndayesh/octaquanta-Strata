@@ -7,6 +7,8 @@
 #include "v2_engine.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_prefill.hpp"
+#include "q4_hc.hpp"
+#include "strata/artifact/dequant.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1803,6 +1805,72 @@ static bool test_v2_mla_attn_parity() {
     return all_ok;
 }
 
+static bool test_ple_q4_0_dequant_parity() {
+    bool all_ok = true;
+    const int dims[2] = {128, 160};
+    for (int di = 0; di < 2; ++di) {
+        const int hd = dims[di];
+        const int nblk = hd / 32;
+        const int rb = nblk * 18;
+        const int64_t rows = 64;
+        std::vector<uint8_t> h_raw(static_cast<size_t>(rows) * rb, 0);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int b = 0; b < nblk; ++b) {
+                uint8_t* bp = h_raw.data() + r * rb + b * 18;
+                uint16_t dh = 0;
+                if (r == 0) {
+                    // Out-of-range +0.0f sentinel row: scale +0.0f, nibble 8 -> (8 - 8) * +0.0f = +0.0f
+                    dh = 0x0000u;
+                    std::memset(bp, 0, 2);
+                    std::memset(bp + 2, 0x88, 16);
+                    continue;
+                } else if (r == 1) {
+                    dh = 0x0001u;   // smallest positive fp16 subnormal
+                } else if (r == 2) {
+                    dh = 0xBC00u;   // -1.0f
+                } else {
+                    dh = static_cast<uint16_t>(xorshift32() & 0xFFFFu);
+                    if (((dh >> 10) & 0x1Fu) == 0x1Fu) dh &= static_cast<uint16_t>(~0x0400u);   // finite fp16 only
+                }
+                bp[0] = static_cast<uint8_t>(dh & 0xFFu);
+                bp[1] = static_cast<uint8_t>(dh >> 8);
+                for (int j = 0; j < 16; ++j) bp[2 + j] = static_cast<uint8_t>(xorshift32() & 0xFFu);
+            }
+        }
+        std::vector<float> h_ref(static_cast<size_t>(rows) * hd, 0.0f);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int b = 0; b < nblk; ++b) {
+                strata::dequantize_q4_0(h_raw.data() + r * rb + b * 18, h_ref.data() + r * hd + b * 32);
+            }
+        }
+        uint8_t* d_raw = nullptr;
+        float* d_out = nullptr;
+        check_cu(cudaMalloc(&d_raw, h_raw.size()), "ple q4 raw malloc");
+        check_cu(cudaMalloc(&d_out, h_ref.size() * sizeof(float)), "ple q4 out malloc");
+        check_cu(cudaMemcpy(d_raw, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice), "ple q4 raw H2D");
+        ple_q4_0_dequant(d_raw, rows, hd, rb, d_out, 0);
+        if (!check_cu(cudaDeviceSynchronize(), "ple q4 sync")) return false;
+        std::vector<float> h_got(h_ref.size(), 0.0f);
+        check_cu(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "ple q4 out D2H");
+        int bit_mismatches = 0;
+        int neg_zero_hits = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            uint32_t br = 0, bg = 0;
+            std::memcpy(&br, &h_ref[i], 4);
+            std::memcpy(&bg, &h_got[i], 4);
+            if (br != bg) ++bit_mismatches;
+            if (i < static_cast<size_t>(hd) && bg != 0x00000000u) ++neg_zero_hits;
+        }
+        const bool ok_d = (bit_mismatches == 0 && neg_zero_hits == 0);
+        std::printf("[Test T ple_q4_0_dequant hd=%3d rb=%2d] bit_mismatch=%d sentinel_bad=%d %s\n",
+                    hd, rb, bit_mismatches, neg_zero_hits, ok_d ? "OK" : "FAIL");
+        all_ok = all_ok && ok_d;
+        cudaFree(d_raw);
+        cudaFree(d_out);
+    }
+    return all_ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (!check_cu(cudaSetDevice(0), "cudaSetDevice(0)")) return 1;
@@ -1836,6 +1904,7 @@ int main() {
     ok = ok && test_v2_gqa_kv_parity();
     ok = ok && test_v2_moe_router_and_slabs_parity();
     ok = ok && test_v2_mla_attn_parity();
+    ok = ok && test_ple_q4_0_dequant_parity();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     if (ok) ok = bench_tier2_moe_speed();
     return ok ? 0 : 1;

@@ -2382,4 +2382,30 @@ void hc_read_fused_f_rdna23(const float* h, const float* norm_w, const uint8_t* 
     }
 }
 
+namespace {
+__global__ void k_ple_q4_0_dequant(const uint8_t* __restrict__ raw, int64_t total_rows, int head_dim, int row_bytes, float* __restrict__ out) {
+    const int d = static_cast<int>(threadIdx.x);
+    if (d >= head_dim) return;
+    const int blk = d >> 5;
+    const int lane = d & 31;
+    const int byte_off = 2 + (lane & 15);
+    const bool hi_nib = (lane >= 16);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x); row < total_rows; row += static_cast<int64_t>(gridDim.x)) {
+        const uint8_t* bp = raw + row * row_bytes + blk * 18;
+        const unsigned short dh = static_cast<unsigned short>(bp[0]) | (static_cast<unsigned short>(bp[1]) << 8);
+        const float sc = __half2float(__ushort_as_half(dh));
+        const uint8_t qbyte = bp[byte_off];
+        const int q = hi_nib ? (qbyte >> 4) : (qbyte & 15);
+        out[row * head_dim + d] = static_cast<float>(q - 8) * sc;
+    }
+}
+}  // namespace
+
+void ple_q4_0_dequant(const uint8_t* raw, int64_t total_rows, int head_dim, int row_bytes, float* out, cudaStream_t s) {
+    if (!raw || !out || total_rows <= 0 || head_dim <= 0 || (head_dim & 31) != 0 || head_dim > 1024 ||
+        row_bytes < (head_dim / 32) * 18) return;
+    const unsigned grid = static_cast<unsigned>(total_rows < 65535 ? total_rows : 65535);
+    k_ple_q4_0_dequant<<<grid, static_cast<unsigned>(head_dim), 0, s>>>(raw, total_rows, head_dim, row_bytes, out);
+}
+
 }  // namespace strata::q4lite::gpu

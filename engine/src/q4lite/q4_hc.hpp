@@ -71,4 +71,7 @@ void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling3
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 
+// Compact Q4_0 PLE row dequantization on GPU (bit-exact match to strata::dequantize_q4_0).
+void ple_q4_0_dequant(const uint8_t* raw, int64_t total_rows, int head_dim, int row_bytes, float* out, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

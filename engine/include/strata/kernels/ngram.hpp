@@ -208,6 +208,10 @@ public:
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// Compact Q4_0 raw gather (both Direct and Mmap/RAM modes): n_tokens x PLE_N_HEADS rows of PLE_ROW_BYTES
+    /// (out-of-range rows filled with scale +0.0f / code 8 so GPU dequant matches +0.0f bit-for-bit).
+    bool is_q4_0() const;
+    bool gather_raw_q4_0(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err);
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
     /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows
