@@ -39,13 +39,13 @@ Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.ggu
 
 | File | Codec | Size | Best For |
 | --- | --- | ---: | --- |
-| **`qwen4_v5_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (**`5,174 pp512` / `196.9 t/s`** MTP / `176.7` @ 16K, `7.4808` PPL `q4_0`) |
-| **`qwen4_v5_fast_mix.strata`** | `E8P12 + S4_K` *(promoted)* | `13.71 GB` | Fastest 1× 16 GB all-around (**`4,821` plain `pp512` / `166.7 t/s`** MTP `q4_0` / `143.0` @ 16K, `7.3622` PPL `q8v4`) |
-| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Balanced 1× 16 GB all-rounder (`4,479` plain `pp512` / `153.1 t/s` MTP `q4_0` / `122.7` @ 16K, `7.3119` PPL `q8v4`) |
-| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.2809` `q8_0`, `4,203` plain `pp512` / `127.0 t/s` MTP `q4_0` / `110.6` @ 16K) |
-| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | **Beats FP8** (`7.1815` PPL `q8v4`; 1× spill `40.5–43.8` @ 8K/16K; 2× GPU recommended) |
-| **`qwen4_v5_ultra_lite.strata`** | `QTIP-3.0 + S4_K` *(promoted)* | `17.47 GB` | Near-Ultra 2× 16 GB (**`4,354` plain `pp512` / `189.4 t/s`** `--spec 3` `k8v4` / `130.3` @ 16K, `7.2256` PPL) |
-| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.1689` PPL `q8_0` / `7.1656` `f16` vs FP8 `7.2061`; `191.9 t/s` `--spec 3` / `143.9` @ 16K)** |
+| **`qwen4_v5_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `11.86 GB` | Fastest & smallest (**`5,548 pp512` / `195.8 t/s`** MTP / `175.3` @ 16K, `7.4808` PPL `q4_0`) |
+| **`qwen4_v5_fast_mix.strata`** | `E8P12 + S4_K` *(promoted)* | `13.71 GB` | Fastest 1× 16 GB all-around (**`5,135` plain `pp512` / `167.3 t/s`** MTP `q4_0` / `143.1` @ 16K, `7.3622` PPL `q8v4`) |
+| `qwen4_v5_mix_e8p12_qtip30.strata` | `Mix` (`E8P12 + QTIP-3.0`) | `13.71 GB` | Balanced 1× 16 GB all-rounder (`4,806` plain `pp512` / `152.6 t/s` MTP `q4_0` / `121.1` @ 16K, `7.3119` PPL `q8v4`) |
+| `qwen4_v5_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `13.88 GB` | Best 1× 16 GB WT2 PPL (`7.2809` `q8_0`, `4,443` plain `pp512` / `125.9 t/s` MTP `q4_0` / `108.4` @ 16K) |
+| `qwen4_v5_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `15.89 GB` | **Beats FP8** (`7.1815` PPL `q8v4`; 1× spill `40.4–45.8` @ 8K/16K; 2× GPU recommended) |
+| **`qwen4_v5_ultra_lite.strata`** | `QTIP-3.0 + S4_K` *(promoted)* | `17.47 GB` | Near-Ultra 2× 16 GB (**`4,662` plain `pp512` / `188.3 t/s`** `--spec 3` `k8v4` / `130.0` @ 16K, `7.2256` PPL) |
+| **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.1689` PPL `q8_0` / `7.1656` `f16` vs FP8 `7.2061`; `3,140` MTP `pp512` / `186.1 t/s` `--spec 3` / `141.8` @ 16K)** |
 | `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
 | `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
 
@@ -57,7 +57,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–S `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, & `hc_read_fused_fn` `14/14` MTP parity; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,174 pp512` / `196.9 t/s` MTP / `176.7 t/s` @ 16K**) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–T `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, `ple_q4_0_dequant`, & `hc_read_fused_fn` `14/14` MTP parity; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K**) |
 | **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (`.strata v1.1` & `.strata v2`, unified prefill + `codes 4, 9..13` + Block-256 RHT wired) |
 | **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act` + Block-256 RHT) |
 | **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*` + Block-256 RHT) |
@@ -67,7 +67,7 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 ## Visual Benchmarks (1× 16 GB RX 9070 XT vs. Official BF16 & FP8)
 
-Measured live with zero manual `STRATA_*` env vars (`T-029` / `v0.4.1`, 9-arch fat build `9d0f938`, auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, WDDM reserve headroom, 16K auto-`k8v4`, RDNA4 fast prefill defaults, and signed `q4_0` KV WMMA fix). Highlights: **`e8p12`** **`5,174 t/s` `pp512`** (`+100.6%`) / **`196.9 t/s`** MTP / **`176.7 t/s`** @ 16K, **`fast_mix`** **`4,821 t/s`** plain `pp512` / **`166.7 t/s`** MTP (`q4_0`) / **`143.0 t/s`** @ 16K, and **`ultra` (`19.92 GB`)** on 2× 16 GB (`--gpu2 1 --spec 3`, **`3,028 t/s`** MTP `pp512` / **`191.9 t/s`** short / `136.4` @ 8K / **`143.9`** @ 16K, **`7.1689` PPL `q8_0`** beating FP8 `7.2061`).
+Measured live with zero manual `STRATA_*` env vars (`T-030` / `v0.4.2`, 9-arch fat build `fc7208d`, auto-enabled `tiered_head=32768`, `act_q8=1`, `mtp_q4=1`, WDDM reserve headroom, 16K auto-`k8v4`, RDNA4 fast prefill defaults, signed `q4_0` KV WMMA fix, and async PLE prefetch + compact `Q4_0` GPU dequant). Highlights: **`e8p12`** **`5,166` plain / `5,548 t/s` MTP `pp512`** (`+17.1%` / `+7.2%` vs `T-029`) / **`195.8 t/s`** MTP / **`175.3 t/s`** @ 16K, **`fast_mix`** **`5,135 t/s`** plain `pp512` / **`167.3 t/s`** MTP (`q4_0`) / **`143.1 t/s`** @ 16K, and **`ultra` (`19.92 GB`)** on 2× 16 GB (`--gpu2 1 --spec 3`, **`3,140 t/s`** MTP `pp512` / **`186.1 t/s`** short / `132.8` @ 8K / **`141.8`** @ 16K, **`7.1689` PPL `q8_0`** beating FP8 `7.2061`).
 
 ![Qwen4-35B-A3B Quality vs Size](assets/benchmarks/bench_quality_vs_size.png)
 
@@ -75,7 +75,7 @@ Measured live with zero manual `STRATA_*` env vars (`T-029` / `v0.4.1`, 9-arch f
 
 ![Usable 8K and 16K Real-Context Benchmarks](assets/benchmarks/bench_context_8k_16k.png)
 
-> **T-029 Prefill & KV Fix (`v0.4.1`) + T-026 8K/16K Verification:** RDNA4 fast prefill defaults (`STRATA_Q4_PF_I8=2`, `gdn_wmma_scan_y16`, fused `k_odce8_{rht,moe_act}_split_i8`), signed `block_q4_0.d` `fabsf(...)` fix in `qsa_prompt_attn.cu`, and 4 CodeRabbit hardening fixes (`9d0f938`) raise `e8p12` `pp512` to **`5,174 t/s`** and `ultra` to **`3,028 t/s`** MTP `pp512` / **`191.9 t/s`**. Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`, override `--vram-reserve` / `STRATA_WIN_WDDM_RESERVE_MB=0`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` remain ON with zero manual flags. Full audit: [`OctaQuanta/audits/t029_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t029_all7_strata_prefill.json) · [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
+> **T-030 Async PLE Prefetch & Compact `Q4_0` GPU Dequant (`v0.4.2`) + T-029/T-026 Verification:** Persistent `PleBgWorker`, compact `Q4_0` raw gather + parameterized GPU `k_ple_q4_0_dequant` (`72 B/row` H2D vs `512 B/row` FP32), `eng.hint_next(...)` in 2×/MTP prefill loops, and pageable double buffers + zero-event `ple_decode_host` for `N < 32` decode (`fc7208d`, **Tests A–T `ALL PASS`**, `EXACT_IDENTICAL` greedy parity) raise `e8p12` `pp512` to **`5,166` plain / `5,548 t/s` MTP**, `fast_mix` plain to **`5,135 t/s`**, `mix` plain to **`4,806 t/s`**, `ultra_lite` to **`4,662` plain / `3,122` MTP**, and `ultra` MTP to **`3,140 t/s`**. Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` remain ON with zero manual flags. Full audit: [`OctaQuanta/audits/t030_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t030_all7_strata_prefill.json) · [`OctaQuanta/audits/t029_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t029_all7_strata_prefill.json) · [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
 ---
 
@@ -93,7 +93,7 @@ hf download mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata \
 
 ### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-**Windows 9-Arch ROCm Prebuilt (`v0.4.1`):** Download **`octaquanta-strata-v0.4.1-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.4.1`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.4.1)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+**Windows 9-Arch ROCm Prebuilt (`v0.4.2`):** Download **`octaquanta-strata-v0.4.2-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.4.2`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.4.2)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
 
 See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
