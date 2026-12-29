@@ -1827,6 +1827,143 @@ void odce8_moe_act(const float* gu, const int8_t* signs, void* out, bool out_q8,
     else k_odce8_moe_act_q4<false><<<N * top_k, 256, smem, s>>>(gu, signs, out, I);
 }
 
+// ODCE8 fused forward RHT + INT8 activation split (eliminates FP32 x_rht VRAM roundtrip + k_split_act_i8 launch)
+template <int NS>
+__global__ void k_odce8_rht_split_i8(const float* __restrict__ x, const int8_t* __restrict__ signs,
+                                     int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc, int dim) {
+    extern __shared__ float sh[];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int t = blockIdx.x;
+    const float inv_sqrt_dim = rsqrtf(static_cast<float>(dim));
+    const float* xb = x + static_cast<size_t>(t) * dim;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        sh[i] = odce8_warp_fwht32(xb[i] * static_cast<float>(signs[i]), lane);
+    }
+    __syncthreads();
+    const int half_d = dim >> 1;
+    int shift = 5;
+    for (int step = 32; step < dim; step <<= 1, ++shift) {
+        const int mask = step - 1;
+        for (int p = tid; p < half_d; p += blockDim.x) {
+            const int i0 = ((p >> shift) << (shift + 1)) | (p & mask);
+            const int i1 = i0 + step;
+            const float a = sh[i0], c = sh[i1];
+            sh[i0] = a + c; sh[i1] = a - c;
+        }
+        __syncthreads();
+    }
+    const int warp = tid >> 5;
+    const int nw = blockDim.x >> 5;
+    for (int b = warp; b < dim / 128; b += nw) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = sh[b * 128 + lane * 4 + j] * inv_sqrt_dim;
+        float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        uint32_t h = 0, l = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float u = v[j] * inv;
+            const float r = rintf(u);
+            h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * j);
+            if constexpr (NS >= 2) {
+                const float d = rintf((u - r) * 254.0f);
+                l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * j);
+            }
+        }
+        const size_t out_off = static_cast<size_t>(t) * dim + b * 128 + lane * 4;
+        *reinterpret_cast<uint32_t*>(q1 + out_off) = h;
+        if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + out_off) = l;
+        if ((lane & 15) == 0) {
+            sc[static_cast<size_t>(t) * (dim >> 6) + b * 2 + (lane >> 4)] = (NS >= 2) ? (am / (127.0f * 254.0f)) : (am / 127.0f);
+        }
+    }
+}
+
+// ODCE8 fused RHT_inv(I) -> silu(g)*u -> RHT_fwd(I) -> INT8 activation split (eliminates FP32 act VRAM roundtrip + k_split_act_i8 launch)
+template <int NS>
+__global__ void k_odce8_moe_act_split_i8(const float* __restrict__ gu, const int8_t* __restrict__ signs,
+                                         int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc, int I) {
+    extern __shared__ float smem[];
+    float* sh_g = smem;
+    float* sh_u = smem + I;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int p = blockIdx.x;
+    const float* gb = gu + static_cast<size_t>(p) * 2 * I;
+    const float* ub = gb + I;
+    const float inv_sqrt_I = rsqrtf(static_cast<float>(I));
+    for (int i = tid; i < I; i += blockDim.x) {
+        sh_g[i] = odce8_warp_fwht32(gb[i], lane);
+        sh_u[i] = odce8_warp_fwht32(ub[i], lane);
+    }
+    __syncthreads();
+    const int half_I = I >> 1;
+    int shift = 5;
+    for (int step = 32; step < I; step <<= 1, ++shift) {
+        const int mask = step - 1;
+        for (int k = tid; k < half_I; k += blockDim.x) {
+            const int i0 = ((k >> shift) << (shift + 1)) | (k & mask);
+            const int i1 = i0 + step;
+            const float ga = sh_g[i0], gc = sh_g[i1];
+            sh_g[i0] = ga + gc; sh_g[i1] = ga - gc;
+            const float ua = sh_u[i0], uc = sh_u[i1];
+            sh_u[i0] = ua + uc; sh_u[i1] = ua - uc;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < I; i += blockDim.x) {
+        const float sgn = static_cast<float>(signs[i]);
+        const float g = sh_g[i] * inv_sqrt_I * sgn;
+        const float u = sh_u[i] * inv_sqrt_I * sgn;
+        const float a = q4_silu(g) * u;
+        sh_g[i] = odce8_warp_fwht32(a * sgn, lane);
+    }
+    __syncthreads();
+    shift = 5;
+    for (int step = 32; step < I; step <<= 1, ++shift) {
+        const int mask = step - 1;
+        for (int k = tid; k < half_I; k += blockDim.x) {
+            const int i0 = ((k >> shift) << (shift + 1)) | (k & mask);
+            const int i1 = i0 + step;
+            const float a = sh_g[i0], c = sh_g[i1];
+            sh_g[i0] = a + c; sh_g[i1] = a - c;
+        }
+        __syncthreads();
+    }
+    const int warp = tid >> 5;
+    const int nw = blockDim.x >> 5;
+    for (int b = warp; b < I / 128; b += nw) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = sh_g[b * 128 + lane * 4 + j] * inv_sqrt_I;
+        float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        uint32_t h = 0, l = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float u = v[j] * inv;
+            const float r = rintf(u);
+            h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * j);
+            if constexpr (NS >= 2) {
+                const float d = rintf((u - r) * 254.0f);
+                l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * j);
+            }
+        }
+        const size_t out_off = static_cast<size_t>(p) * I + b * 128 + lane * 4;
+        *reinterpret_cast<uint32_t*>(q1 + out_off) = h;
+        if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + out_off) = l;
+        if ((lane & 15) == 0) {
+            sc[static_cast<size_t>(p) * (I >> 6) + b * 2 + (lane >> 4)] = (NS >= 2) ? (am / (127.0f * 254.0f)) : (am / 127.0f);
+        }
+    }
+}
+
 template <bool FUSE_INJECT>
 __global__ void k_odce8_moe_merge_rht_inv_q4(const float* __restrict__ ye, const float* __restrict__ rw,
                                              const float* __restrict__ sh_y, const float* __restrict__ sg,
@@ -2812,7 +2949,6 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!tc8_available(dev)) return false;
-    if (split_mode >= 2 && halo_m == 0) return false;
     static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
     const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
@@ -2822,7 +2958,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (split_mode == 1) {
-        if (halo_m == 0 || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
+        if (elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
             if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
         }
     } else if (split_mode == 2 || split_mode == 3) {
@@ -3001,6 +3137,15 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     if (cudaGetDevice(&dev) == cudaSuccess && bw::wave_fast_on(dev)) {
         auto_tn = avg >= 32 ? 64 : avg >= 8 ? 32 : 16;
     }
+#else
+    {
+        int dev = 0;
+        cudaDeviceProp dp{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&dp, dev) == cudaSuccess &&
+            std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
+            auto_tn = avg >= 32 ? 64 : avg >= 12 ? 32 : 16;
+        }
+    }
 #endif
     w.tn = (force == 16 || force == 32 || force == 64) ? force : auto_tn;
     w.use_code_lists = false;
@@ -3042,6 +3187,59 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+}
+
+static bool tc8_ensure_x(GroupWork& w, size_t elems) {
+    if (elems <= w.x_cap && w.xh && w.xl && w.xs) return true;
+    cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
+    w.xh = w.xl = w.xm = nullptr;
+    w.xs = nullptr;
+    const size_t cap = std::max(elems, w.x_cap);
+    const bool ok = cudaMalloc(reinterpret_cast<void**>(&w.xh), cap * 2) == cudaSuccess &&
+                    cudaMalloc(reinterpret_cast<void**>(&w.xl), cap * 2) == cudaSuccess &&
+                    cudaMalloc(reinterpret_cast<void**>(&w.xs), cap / 64 * 4) == cudaSuccess;
+    if (!ok) {
+        cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
+        w.xh = w.xl = w.xm = nullptr; w.xs = nullptr; w.x_cap = 0;
+        return false;
+    }
+    w.x_cap = cap;
+    return true;
+}
+
+bool grouped_tc_gu_odce8_rht(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                             int P, int top_k, int D, int I, const float* x_in, const int8_t* signs, float* gu, unsigned code_mask, cudaStream_t s) {
+    if (w.tn == 0 || g_pf_i8_moe <= 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc8_available(dev)) return false;
+    const int ns = tc8_ns(g_pf_i8_moe);
+    const int N = P / top_k;
+    if (!tc8_ensure_x(w, static_cast<size_t>(N) * static_cast<size_t>(D))) return false;
+    const size_t smem = static_cast<size_t>(D) * sizeof(float);
+    if (ns >= 2) k_odce8_rht_split_i8<2><<<N, 256, smem, s>>>(x_in, signs, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, D);
+    else k_odce8_rht_split_i8<1><<<N, 256, smem, s>>>(x_in, signs, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, D);
+    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, I, gu, code_mask, s};
+    if (ns >= 2) tc8_tn<false, 2>(a);
+    else tc8_tn<false, 1>(a);
+    return true;
+}
+
+bool grouped_tc_dn_odce8_act(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                             int P, int top_k, int D, int I, const float* gu_in, const int8_t* signs, float* ye, unsigned code_mask, cudaStream_t s) {
+    if (w.tn == 0 || g_pf_i8_moe <= 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc8_available(dev)) return false;
+    const int ns = tc8_ns(g_pf_i8_moe);
+    if (!tc8_ensure_x(w, static_cast<size_t>(P) * static_cast<size_t>(I))) return false;
+    const size_t smem = static_cast<size_t>(2 * I) * sizeof(float);
+    if (ns >= 2) k_odce8_moe_act_split_i8<2><<<P, 256, smem, s>>>(gu_in, signs, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, I);
+    else k_odce8_moe_act_split_i8<1><<<P, 256, smem, s>>>(gu_in, signs, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, I);
+    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, ye, code_mask, s};
+    if (ns >= 2) tc8_tn<true, 2>(a);
+    else tc8_tn<true, 1>(a);
+    return true;
 }
 
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,

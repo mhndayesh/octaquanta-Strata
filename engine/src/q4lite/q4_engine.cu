@@ -440,7 +440,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #else
         {
             cudaDeviceProp dp{};
-            if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) pf_default = 1;
+            if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess) {
+                if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) pf_default = 2;
+                else if (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0) pf_default = 1;
+            }
         }
 #endif
         const int all = env_int("STRATA_Q4_PF_I8", pf_default);
@@ -1383,14 +1386,28 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool use_win_tc = I.win_mode && N >= bw::win_tc_min_n(opt.device) && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
         static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
+        static const bool r4_hc_pf = [] { const char* v = std::getenv("STRATA_Q4_RDNA4_HC_PF"); return v == nullptr || std::atoi(v) != 0; }();
+        bool is_gfx12_hc = false;
+#if defined(STRATA_USE_HIP)
+        {
+            static int g12_cache[64] = {};
+            const int ds = opt.device & 63;
+            if (g12_cache[ds] == 0) {
+                cudaDeviceProp dp{};
+                g12_cache[ds] = (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) ? 2 : 1;
+            }
+            is_gfx12_hc = (g12_cache[ds] == 2);
+        }
+#endif
         if (!no_fuse && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) &&
             (N == 1 || !gpu::rdna23_exact_enabled())) {   // EXACT: N = 2..16 run the switch-off path's unfused chain (hc_norm, fwht128, gemv_dense, hc_down_act, hc_mix): this fused read's arithmetic differs there (mixed input x, RX 7900 XT, N = 3); N = 1 is the switch-off path's own kernel family
             gpu::hc_read_fused_f_rdna23(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if ((I.halo == 2 || (is_gfx12_hc && r4_hc_pf && gpu::g_pf_i8_dense > 0)) && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
-            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st)) {
-            // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read (~112 GB -> ~31 GB DRAM per 4K chunk)
+            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st,
+                                      hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep)) {
+            // STRATA_HALO_Q4 / RDNA4 fast form (HIP gfx11/gfx12): fused prefill HC read (~112 GB -> ~31 GB DRAM per 4K chunk)
         } else if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok_halo(c.hc, D, c.hc_rank, HD, N) &&
             (N <= 4 || I.win_mode || (I.batch && !I.seg))) {
@@ -1608,10 +1625,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
 #endif
         const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+                           gpu::dense_gemm_reuse(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         bool xr_q8_ready = false;
+        bool sh_down_done = false;
         if (sh_win_tc || sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
+#if defined(STRATA_USE_HIP)
+            if (sh_tc && gpu::g_pf_i8_dense > 0 && N >= 16 && (c.I_shared & 255) == 0 &&
+                (e.sh_down.code == 4 || e.sh_down.code == 5 || e.sh_down.code == 6 || e.sh_down.code == 8)) {
+                sh_down_done = gpu::dense_gemm_fwht(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, e.sh_down.qp, e.sh_down.ep, I.sh_a, N, I.sh_y, D, s2);
+            }
+#endif
         } else if (I.halo == 2 && !two && g_halo_dense_q8 && I.moe.q8_max > 0 && N <= I.moe.q8_max && e.sh_gate.code == 8 && e.sh_up.code == 8 && e.sh_gate.p && e.sh_up.p) {
             gpu::quant_q8(I.xr, I.moe.q8x, N, D, false, st);
             xr_q8_ready = true;
@@ -1621,8 +1645,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else {
             L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         }
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        if (!sh_down_done) {
+            L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+            gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        }
         const bool fused_router_wide = I.win_mode && N > 16 && N <= 64 && bw::exact_mode(opt.device) && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, 16);
         const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") &&
                                   ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16) || I.spec_verify)) ||
@@ -1901,13 +1927,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
                     const bool ep_active = (ep1_ != nullptr && !I.batch && !I.seg && !m_->stager);
                     const bool send_q8 = ep_active && (use_r2_q8_pf || use_q8_dec) && (static_cast<size_t>(N) <= ep1_->oq8_m);
+                    const bool use_fused_odce8_tc = !ep_active && use_tc_path && gpu::g_pf_i8_moe > 0;
                     if (use_r2_q8_pf) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         if (ep_active && !send_q8) gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
                     } else if (use_q8_dec) {
                         gpu::odce8_rht_q8(I.x, m_->d_rht_signs_2048, I.odce8_q8x, N, D, st);
                         if (ep_active && !send_q8) gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
-                    } else {
+                    } else if (!use_fused_odce8_tc) {
                         gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
                     }
 
@@ -1986,6 +2013,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         gpu::rdna2_grouped_gu_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8x, I.gu, st);
                         gpu::odce8_moe_act(I.gu, m_->d_rht_signs_512, I.odce8_q8a, true, N, c.top_k, c.I_moe, st);
                         gpu::rdna2_grouped_dn_q8(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.odce8_q8a, I.ye, st);
+                    } else if (use_fused_odce8_tc) {
+                        gpu::grouped_tc_route(I.moe.gw, I.ridx, P, st);
+                        if (!gpu::grouped_tc_gu_odce8_rht(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.x, m_->d_rht_signs_2048, I.gu, I.moe.tc_mask, st) ||
+                            !gpu::grouped_tc_dn_odce8_act(I.moe.gw, m_->d_sec4, m_->d_experts, lb, sp, P, c.top_k, D, c.I_moe, I.gu, m_->d_rht_signs_512, I.ye, I.moe.tc_mask, st)) {
+                            gpu::odce8_rht(I.x, m_->d_rht_signs_2048, I.x_rht, N, D, 0, st);
+                            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, false);
+                        }
                     } else if (use_q8_dec) {
                         moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.x_rht, I.gu, I.act, I.ye, st, eff_slabs, I.odce8_q8x, I.odce8_q8a, true);
                     } else {
@@ -2130,10 +2164,23 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
-        L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
-        gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
-        gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        bool ple_kv_fused = false;
+#if defined(STRATA_USE_HIP)
+        if (N >= 16 && gpu::g_pf_i8_dense > 0 && (c.ple_dim & 255) == 0 &&
+            (Ly.ple.key.code == 4 || Ly.ple.key.code == 5 || Ly.ple.key.code == 6 || Ly.ple.key.code == 8) &&
+            (Ly.ple.value.code == 4 || Ly.ple.value.code == 5 || Ly.ple.value.code == 6 || Ly.ple.value.code == 8)) {
+            if (gpu::dense_gemm_fwht(Ly.ple.key.p, Ly.ple.key.code, Ly.ple.key.rows, Ly.ple.key.cols, Ly.ple.key.qp, Ly.ple.key.ep, I.ple_emb, N, I.ple_key, HD, st)) {
+                gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+                ple_kv_fused = gpu::dense_gemm_reuse(Ly.ple.value.p, Ly.ple.value.code, Ly.ple.value.rows, Ly.ple.value.cols, Ly.ple.value.qp, Ly.ple.value.ep, I.ple_emb, N, I.ple_val, D, st);
+            }
+        }
+#endif
+        if (!ple_kv_fused) {
+            L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
+            gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+            gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+            gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        }
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);

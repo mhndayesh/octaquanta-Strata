@@ -18,4 +18,12 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
 // bytes (the caller's oc buffer).  Returns false, having launched nothing, on any other device (CUDA builds: always) or for T < 64: the caller keeps the FP32 chunk scan + out_norm_kernel.
 bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma, float eps, void* scratch, int64_t T, float* y, cudaStream_t stream);
 
+// HIP (gfx12, q4_gdn_wmma.cu): fused FP16 causal conv + SiLU + L2 norm + WMMA chunked scan outputting FP16 y16 directly (no k_h16_to_f32).
+// Runs gdn_conv_l2_h16_kernel on (hist, qkv, conv_w) -> h16 inside h_scratch, then prep/scan -> y16 inside oc_scratch.
+// Caller must update hist AFTER this call (conv_hist_kernel). Returns false on non-gfx12 or unsupported T.
+bool gdn_wmma_scan_y16(float* state, const float* hist, const float* qkv, const float* conv_w,
+                       const float* gate, const float* beta, const float* z, const float* gamma,
+                       float eps, void* h_scratch, void* oc_scratch, int64_t T,
+                       const uint16_t*& y16_out, cudaStream_t stream);
+
 }  // namespace strata::q4lite

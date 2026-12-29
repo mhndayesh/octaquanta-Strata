@@ -138,6 +138,11 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
                    unsigned code_mask, cudaStream_t s);
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s);
+// ODCE8 fused RHT + INT8 split prefill entrypoints (eliminates FP32 x_rht / act VRAM roundtrips + tc8_split launches)
+bool grouped_tc_gu_odce8_rht(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                             int P, int top_k, int D, int I, const float* x_in, const int8_t* signs, float* gu, unsigned code_mask, cudaStream_t s);
+bool grouped_tc_dn_odce8_act(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs,
+                             int P, int top_k, int D, int I, const float* gu_in, const int8_t* signs, float* ye, unsigned code_mask, cudaStream_t s);
 
 // Phase 2 PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE (M = 1..8, routed + folded shared expert id=256)
 struct MonoMoeSharedDesc {

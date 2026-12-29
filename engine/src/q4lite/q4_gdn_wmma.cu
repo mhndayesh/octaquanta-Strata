@@ -60,9 +60,39 @@ bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float*
     return true;
 }
 
+bool gdn_wmma_scan_y16(float* state, const float* hist, const float* qkv, const float* conv_w,
+                       const float* gate, const float* beta, const float* z, const float* gamma,
+                       float eps, void* h_scratch, void* oc_scratch, int64_t T,
+                       const uint16_t*& y16_out, cudaStream_t s) {
+    y16_out = nullptr;
+    constexpr int64_t kMinT = 64;
+    constexpr size_t kVal = static_cast<size_t>(HV) * S;
+    if (T < kMinT || (T & 63) != 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+    if (std::strncmp(p.gcnArchName, "gfx12", 5) != 0) return false;
+    _Float16* h16 = reinterpret_cast<_Float16*>(h_scratch);
+    unsigned char* base = static_cast<unsigned char*>(oc_scratch);
+    _Float16* tp = reinterpret_cast<_Float16*>(base);
+    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(T) * kVal * 2);
+    const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    const int64_t ld16 = static_cast<int64_t>(kVal);
+    gdn_conv_l2_h16_kernel<<<dim3(static_cast<unsigned>(C / S), static_cast<unsigned>((T + CONV_TILE - 1) / CONV_TILE)), S, 0, s>>>(
+        hist, qkv, conv_w, h16, T, eps);
+    gdn_w12_prep_kernel<true><<<dim3(HK, static_cast<unsigned>(nch)), 32 * GW_VPK, 0, s>>>(
+        nullptr, h16, gate, beta, tp, T);
+    gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(
+        state, nullptr, h16, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    y16_out = y16;
+    return true;
+}
+
 }  // namespace strata::q4lite
 #else
 namespace strata::q4lite {
 bool gdn_wmma_scan(float*, const float*, const float*, const float*, const float*, const float*, float, void*, int64_t, float*, cudaStream_t) { return false; }
+bool gdn_wmma_scan_y16(float*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, float, void*, void*, int64_t, const uint16_t*&, cudaStream_t) { return false; }
 }  // namespace strata::q4lite
 #endif
