@@ -268,6 +268,9 @@ void V2Model::destroy() {
     rht_signs.clear();
     layers.clear();
     embed = V2Matrix{};
+    embed_on_host = false;
+    embed_host_buf.clear();
+    embed_row_bytes = 0;
     lm_head = V2Matrix{};
     output_norm = nullptr;
     moe_slab_base = nullptr;
@@ -276,7 +279,7 @@ void V2Model::destroy() {
     vram_bytes = 0;
 }
 
-bool V2Model::load(const std::string& path, int dev, std::string& err) {
+bool V2Model::load(const std::string& path, int dev, std::string& err, int embed_host_mode) {
     destroy();
     device = dev;
 
@@ -356,13 +359,45 @@ bool V2Model::load(const std::string& path, int dev, std::string& err) {
     }
 
     // 2. Embeddings & output norm & lm_head
-    if (!load_matrix(reader, sec1_off, man, "model.embed_tokens.weight", "", false,
-                     stage, owned_allocs_, vram_bytes, rht_signs, embed, err)) {
-        destroy();
-        return false;
-    }
     const bool plus1 = a.is_rmsnorm_plus1();
-    if (!load_opt_norm(reader, sec1_off, man, "model.norm.weight", plus1, true,
+    const bool can_host_embed = !a.tie_word_embeddings && (man.find_tensor("lm_head.weight") != nullptr);
+    int eh_env = -1;
+    if (const char* e = std::getenv("STRATA_V2_EMBED_HOST")) {
+        if (e[0] == '1') eh_env = 1;
+        else if (e[0] == '0') eh_env = 0;
+    }
+    const int eh_req = (embed_host_mode >= 0) ? embed_host_mode : eh_env;
+    size_t free_b0 = 0, total_b0 = 0;
+    cudaMemGetInfo(&free_b0, &total_b0);
+    const bool auto_host_embed = can_host_embed && (file_bytes + (2ull << 30) > free_b0);
+    embed_on_host = can_host_embed && (eh_req == 1 || (eh_req < 0 && auto_host_embed));
+    if (embed_on_host) {
+        const V2TensorInfo* eti = man.find_tensor("model.embed_tokens.weight");
+        if (!eti || eti->shape.size() != 2 || (eti->code != 0 && eti->code != 8)) {
+            err = "v2 model invalid embed_tokens tensor for host mode";
+            destroy();
+            return false;
+        }
+        embed = V2Matrix{};
+        embed.code = eti->code;
+        embed.rows = static_cast<int>(eti->shape[0]);
+        embed.cols = static_cast<int>(eti->shape[1]);
+        embed.bytes = eti->bytes;
+        embed_row_bytes = static_cast<size_t>(eti->bytes) / static_cast<size_t>(embed.rows);
+        embed_host_buf.resize(static_cast<size_t>(eti->bytes));
+        if (!reader.read_at(sec1_off + eti->offset, embed_host_buf.data(), static_cast<size_t>(eti->bytes), err)) {
+            err = "read host embed_tokens: " + err;
+            destroy();
+            return false;
+        }
+    } else {
+        if (!load_matrix(reader, sec1_off, man, "model.embed_tokens.weight", "", false,
+                         stage, owned_allocs_, vram_bytes, rht_signs, embed, err)) {
+            destroy();
+            return false;
+        }
+    }
+    if (!load_opt_norm(reader, sec1_off, man, "model.norm.weight", plus1 && a.final_norm_plus1, true,
                        stage, owned_allocs_, vram_bytes, output_norm, err)) {
         destroy();
         return false;
@@ -444,6 +479,12 @@ bool V2Model::load(const std::string& path, int dev, std::string& err) {
                 !lm("self_attn.o_proj", true, lw.o_proj)) {
                 destroy();
                 return false;
+            }
+            if (a.attn_gate) {
+                if (!lm("self_attn.gate_proj", false, lw.attn_gate_proj)) {
+                    destroy();
+                    return false;
+                }
             }
         }
 
@@ -541,9 +582,9 @@ bool V2Model::load(const std::string& path, int dev, std::string& err) {
                            stage, owned_allocs_, vram_bytes, lw.pre_ffn_norm, err) ||
             !load_opt_norm(reader, sec1_off, man, p + ".post_feedforward_layernorm.weight", plus1, false,
                            stage, owned_allocs_, vram_bytes, lw.post_ffn_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.q_norm.weight", plus1, a.qk_norm,
+            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.q_norm.weight", plus1 && a.qk_norm_plus1, a.qk_norm,
                            stage, owned_allocs_, vram_bytes, lw.q_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.k_norm.weight", plus1, a.qk_norm,
+            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.k_norm.weight", plus1 && a.qk_norm_plus1, a.qk_norm,
                            stage, owned_allocs_, vram_bytes, lw.k_norm, err)) {
             destroy();
             return false;
@@ -637,6 +678,8 @@ std::string V2Model::describe() const {
        << " qk_norm=" << (a.qk_norm ? 1 : 0)
        << " post_norm=" << (a.post_norm ? 1 : 0)
        << " tied=" << (lm_head_tied ? 1 : 0)
+       << " embed_host=" << (embed_on_host ? 1 : 0)
+       << " attn_gate=" << (a.attn_gate ? 1 : 0)
        << " rht_b=" << (man.odce8_rht ? man.odce8_rht_block_size : 0)
        << " file=" << (static_cast<double>(file_bytes) / 1e9) << " GB"
        << " vram=" << (static_cast<double>(vram_bytes) / 1e9) << " GB"

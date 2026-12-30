@@ -23,7 +23,7 @@ struct V2Matrix {
 
 struct V2LayerWeights {
     // GQA attention weights
-    V2Matrix q_proj, k_proj, v_proj, o_proj;
+    V2Matrix q_proj, k_proj, v_proj, attn_gate_proj, o_proj;
     // MLA attention weights (DeepSeek-V2/V3)
     V2Matrix q_a_proj, q_b_proj, kv_a_proj;
     float* q_a_norm = nullptr;
@@ -60,7 +60,7 @@ public:
     V2Model(const V2Model&) = delete;
     V2Model& operator=(const V2Model&) = delete;
 
-    bool load(const std::string& path, int device, std::string& err);
+    bool load(const std::string& path, int device, std::string& err, int embed_host_mode = -1);
     void destroy();
 
     const int8_t* sign_for(int dim) const {
@@ -73,6 +73,9 @@ public:
     V2Manifest man;
     int device = 0;
     V2Matrix embed;
+    bool embed_on_host = false;
+    std::vector<uint8_t> embed_host_buf;
+    size_t embed_row_bytes = 0;
     V2Matrix lm_head;
     bool lm_head_tied = false;
     float* output_norm = nullptr;

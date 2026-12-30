@@ -508,6 +508,7 @@ int main(int argc, char** argv) {
                 v2o.info = o.info;
                 v2o.serve = o.serve;
                 v2o.version = o.version;
+                v2o.embed_host = o.embed_host;
                 v2o.proto_out = serve_detail::g_out;
                 return strata::v2::v2_run_cli(v2o);
             }

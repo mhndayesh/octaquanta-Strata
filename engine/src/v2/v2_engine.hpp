@@ -37,14 +37,16 @@ struct V2CliOpts {
     bool info = false;
     bool serve = false;
     bool version = false;
+    int embed_host = -1;         // --embed-host on|off|auto (-1 auto)
     FILE* proto_out = nullptr;   // optional pre-redirected stdout stream from q4_main --serve
 };
 
 struct V2KvCache {
     void* k_data = nullptr;
     void* v_data = nullptr;
-    uint16_t* k_scale = nullptr;  // int8 only: [max_ctx, nkv]
-    uint16_t* v_scale = nullptr;  // int8 only: [max_ctx, nkv]
+    uint16_t* k_scale = nullptr;  // int8 only: [kv_cap, nkv]
+    uint16_t* v_scale = nullptr;  // int8 only: [kv_cap, nkv]
+    int kv_cap = 0;               // ring capacity (sw + max_tokens for sliding layers, else max_ctx)
 };
 
 class V2Engine {
@@ -88,9 +90,13 @@ private:
 
     std::vector<V2KvCache> kv_;
     std::vector<void*> owned_allocs_;
+    std::vector<void*> owned_host_allocs_;
 
     // Fixed device buffers (graph-capturable addresses)
     int* d_ids_ = nullptr;
+    int* d_iota_ = nullptr;
+    void* d_embed_rows_ = nullptr;
+    uint8_t* h_embed_stage_ = nullptr;
     int* d_pos_ = nullptr;
     int* d_argmax_ = nullptr;
     float* d_h_ = nullptr;
@@ -98,6 +104,7 @@ private:
     float* d_q_ = nullptr;
     float* d_k_ = nullptr;
     float* d_v_ = nullptr;
+    float* d_attn_gate_ = nullptr;
     float* d_attn_ = nullptr;
     float* d_o_ = nullptr;
     float* d_gate_ = nullptr;

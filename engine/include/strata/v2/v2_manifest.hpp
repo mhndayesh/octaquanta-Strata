@@ -36,6 +36,12 @@ struct V2ArchSpec {
     std::string norm_type = "rmsnorm";   // rmsnorm | rmsnorm_plus1
     bool post_norm = false;
     bool qk_norm = false;
+    bool embed_norm = false;
+    float post_norm_eps = 0.0f;
+    bool final_norm_plus1 = true;
+    bool qk_norm_plus1 = true;
+    bool attn_gate = false;
+    float logit_scale = 1.0f;
     float embed_scale = 1.0f;
     float attn_scale = 0.0f;
     float attn_logit_softcap = 0.0f;
@@ -102,6 +108,10 @@ struct V2ArchSpec {
 
     float effective_attn_scale() const {
         return attn_scale > 0.0f ? attn_scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    }
+
+    float effective_post_norm_eps() const {
+        return post_norm_eps > 0.0f ? post_norm_eps : rms_norm_eps;
     }
 
     int effective_rope_dim() const {
@@ -246,6 +256,12 @@ inline bool parse_v2_manifest(const std::string& json_str, V2Manifest& out, std:
     a.norm_type = gs(*aj, "norm_type", "rmsnorm");
     a.post_norm = gb(*aj, "post_norm", false);
     a.qk_norm = gb(*aj, "qk_norm", false);
+    a.embed_norm = gb(*aj, "embed_norm", false);
+    a.post_norm_eps = gf(*aj, "post_norm_eps", 0.0f);
+    a.final_norm_plus1 = gb(*aj, "final_norm_plus1", true);
+    a.qk_norm_plus1 = gb(*aj, "qk_norm_plus1", true);
+    a.attn_gate = gb(*aj, "attn_gate", false);
+    a.logit_scale = gf(*aj, "logit_scale", 1.0f);
     a.embed_scale = gf(*aj, "embed_scale", 1.0f);
     a.attn_scale = gf(*aj, "attn_scale", 0.0f);
     a.attn_logit_softcap = gf(*aj, "attn_logit_softcap", 0.0f);

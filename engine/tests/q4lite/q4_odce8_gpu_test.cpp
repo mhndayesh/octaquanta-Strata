@@ -1871,6 +1871,144 @@ static bool test_ple_q4_0_dequant_parity() {
     return all_ok;
 }
 
+static bool test_v2_dense_wmma_parity() {
+    if (!strata::q4lite::gpu::dense_odce8_init(0)) return false;
+    const int codes[] = {4, 8, 11, 12, 13};
+    const char* names[] = {"S4_K", "S8_K", "E8P12", "QTIP25", "QTIP30"};
+    const int M = 256, K = 512;
+    const int nsb = K / 256;
+    const int k_q8 = K / 64;
+    const bool has_wmma = strata::q4lite::gpu::odce8_dense_wmma_available(0);
+    bool all_ok = true;
+
+    for (int N : {64, 192}) {
+        std::vector<float> h_x(static_cast<size_t>(N) * K);
+        for (auto& v : h_x) v = randf(1.0f);
+        float* d_x = nullptr;
+        Q8Blk* d_xq8 = nullptr;
+        check_cu(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "tu x");
+        check_cu(cudaMalloc(&d_xq8, static_cast<size_t>(N) * k_q8 * sizeof(Q8Blk)), "tu xq8");
+        check_cu(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "tu h2d x");
+        strata::q4lite::gpu::quant_q8(d_x, d_xq8, N, K, false, 0);
+
+        for (int ci = 0; ci < 5; ++ci) {
+            const int code = codes[ci];
+            const size_t sbb = static_cast<size_t>(sb_bytes(code));
+            std::vector<uint8_t> h_w(static_cast<size_t>(M) * nsb * sbb);
+            const uint16_t dh = strata::q4lite::q4_f32_to_fp16(0.02f);
+            for (size_t b = 0; b < static_cast<size_t>(M) * nsb; ++b) {
+                uint8_t* blk = h_w.data() + b * sbb;
+                std::memcpy(blk, &dh, 2);
+                blk[2] = 170; blk[3] = 210; blk[4] = 195; blk[5] = 240;
+                for (size_t j = 6; j < sbb; ++j) blk[j] = static_cast<uint8_t>((xorshift32() >> 8) & 0xFFu);
+            }
+            std::vector<float> h_ref(static_cast<size_t>(N) * M, 0.0f);
+            strata::q4lite::gpu::odce8_dense_cpu_ref(h_w.data(), code, M, K, h_x.data(), N, h_ref.data());
+
+            uint8_t* d_w = nullptr;
+            float* d_o0 = nullptr;
+            float* d_o1 = nullptr;
+            check_cu(cudaMalloc(&d_w, h_w.size()), "tu w");
+            check_cu(cudaMalloc(&d_o0, h_ref.size() * sizeof(float)), "tu o0");
+            check_cu(cudaMalloc(&d_o1, h_ref.size() * sizeof(float)), "tu o1");
+            check_cu(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "tu h2d w");
+
+            strata::q4lite::gpu::odce8_dense_set_wmma_override(0);
+            strata::q4lite::gpu::odce8_dense_gemv_q8(d_w, code, M, K, d_xq8, N, d_o0, M, false, 0);
+            strata::q4lite::gpu::odce8_dense_set_wmma_override(1);
+            strata::q4lite::gpu::odce8_dense_gemv_q8(d_w, code, M, K, d_xq8, N, d_o1, M, false, 0);
+            strata::q4lite::gpu::odce8_dense_set_wmma_override(-1);
+            if (!check_cu(cudaDeviceSynchronize(), "tu sync")) return false;
+
+            std::vector<float> h_o0(h_ref.size()), h_o1(h_ref.size());
+            check_cu(cudaMemcpy(h_o0.data(), d_o0, h_o0.size() * sizeof(float), cudaMemcpyDeviceToHost), "tu d2h o0");
+            check_cu(cudaMemcpy(h_o1.data(), d_o1, h_o1.size() * sizeof(float), cudaMemcpyDeviceToHost), "tu d2h o1");
+
+            double nr = 0.0, e0 = 0.0, e1 = 0.0, max_01 = 0.0;
+            for (size_t i = 0; i < h_ref.size(); ++i) {
+                const double r = h_ref[i], a = h_o0[i], b = h_o1[i];
+                nr += r * r;
+                e0 += (a - r) * (a - r);
+                e1 += (b - r) * (b - r);
+                max_01 = std::max(max_01, std::fabs(a - b));
+            }
+            const double rel0 = std::sqrt(e0 / std::max(1e-30, nr));
+            const double rel1 = std::sqrt(e1 / std::max(1e-30, nr));
+            const bool ok_c = rel0 < 0.01 && rel1 < 0.01 && max_01 < 1e-3;
+            std::printf("[Test U v2_dense_%-6s N=%3d wmma=%d] rel_dp4a=%.4f rel_wmma=%.4f max_diff=%.2e %s\n",
+                        names[ci], N, has_wmma ? 1 : 0, rel0, rel1, max_01, ok_c ? "OK" : "FAIL");
+            all_ok = all_ok && ok_c;
+            cudaFree(d_w); cudaFree(d_o0); cudaFree(d_o1);
+        }
+        cudaFree(d_x); cudaFree(d_xq8);
+    }
+
+    // Microbenchmark on Muse 1.5 FFN shape: [6656, 19968] x [512, 19968]^T
+    const int BM = 6656, BK = 19968, BN = 512;
+    const int b_nsb = BK / 256;
+    const int b_kq8 = BK / 64;
+    Q8Blk* d_bx = nullptr;
+    float* d_bo = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    bool ev0_ok = false, ev1_ok = false;
+    bool bench_ok = check_cu(cudaMalloc(&d_bx, static_cast<size_t>(BN) * b_kq8 * sizeof(Q8Blk)), "tub x") &&
+                    check_cu(cudaMalloc(&d_bo, static_cast<size_t>(BN) * BM * sizeof(float)), "tub o") &&
+                    check_cu(cudaMemset(d_bx, 0x05, static_cast<size_t>(BN) * b_kq8 * sizeof(Q8Blk)), "tub memset x");
+    if (bench_ok) {
+        ev0_ok = check_cu(cudaEventCreate(&ev0), "tub ev0");
+        ev1_ok = check_cu(cudaEventCreate(&ev1), "tub ev1");
+        bench_ok = ev0_ok && ev1_ok;
+    }
+    if (bench_ok) {
+        std::printf("\n=== Muse 1.5 Dense [6656 x 19968] Prefill N=512 (dp4a_tiled vs WMMA) ===\n");
+        for (int ci = 0; ci < 5 && bench_ok; ++ci) {
+            const int code = codes[ci];
+            const size_t wbytes = static_cast<size_t>(BM) * b_nsb * sb_bytes(code);
+            uint8_t* d_bw = nullptr;
+            if (!check_cu(cudaMalloc(&d_bw, wbytes), "tub w") ||
+                !check_cu(cudaMemset(d_bw, 0x11, wbytes), "tub memset w")) {
+                bench_ok = false;
+                if (d_bw) cudaFree(d_bw);
+                break;
+            }
+            float ms[2] = {};
+            for (int arm = 0; arm < 2 && bench_ok; ++arm) {
+                strata::q4lite::gpu::odce8_dense_set_wmma_override(arm);
+                strata::q4lite::gpu::odce8_dense_gemv_q8(d_bw, code, BM, BK, d_bx, BN, d_bo, BM, false, 0);
+                if (!check_cu(cudaDeviceSynchronize(), "tub warmup sync") ||
+                    !check_cu(cudaEventRecord(ev0, 0), "tub ev0 rec")) {
+                    bench_ok = false;
+                    break;
+                }
+                for (int r = 0; r < 5; ++r) {
+                    strata::q4lite::gpu::odce8_dense_gemv_q8(d_bw, code, BM, BK, d_bx, BN, d_bo, BM, false, 0);
+                }
+                if (!check_cu(cudaEventRecord(ev1, 0), "tub ev1 rec") ||
+                    !check_cu(cudaEventSynchronize(ev1), "tub ev1 sync") ||
+                    !check_cu(cudaEventElapsedTime(&ms[arm], ev0, ev1), "tub elapsed")) {
+                    bench_ok = false;
+                    break;
+                }
+                ms[arm] /= 5.0f;
+            }
+            strata::q4lite::gpu::odce8_dense_set_wmma_override(-1);
+            if (bench_ok) {
+                const double tflops1 = (2.0 * BM * BK * BN) / (ms[1] * 1e9);
+                std::printf("  %-6s  dp4a_tiled=%6.2f ms | wmma=%6.2f ms (%5.2fx, %5.1f TFLOPS)\n",
+                            names[ci], ms[0], ms[1], ms[0] / std::max(1e-6f, ms[1]), tflops1);
+            }
+            cudaFree(d_bw);
+        }
+    }
+    strata::q4lite::gpu::odce8_dense_set_wmma_override(-1);
+    if (ev0_ok) cudaEventDestroy(ev0);
+    if (ev1_ok) cudaEventDestroy(ev1);
+    if (d_bx) cudaFree(d_bx);
+    if (d_bo) cudaFree(d_bo);
+    all_ok = all_ok && bench_ok;
+    return all_ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (!check_cu(cudaSetDevice(0), "cudaSetDevice(0)")) return 1;
@@ -1905,6 +2043,7 @@ int main() {
     ok = ok && test_v2_moe_router_and_slabs_parity();
     ok = ok && test_v2_mla_attn_parity();
     ok = ok && test_ple_q4_0_dequant_parity();
+    ok = ok && test_v2_dense_wmma_parity();
     std::printf("%s\n", ok ? "ALL PASS" : "FAIL");
     if (ok) ok = bench_tier2_moe_speed();
     return ok ? 0 : 1;

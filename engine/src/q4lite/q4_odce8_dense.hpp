@@ -15,9 +15,19 @@ bool dense_odce8_init(int device);
 
 // Dense GEMV/GEMM with Q8_1 (64-wide) activations: codes 4 (S4_K), 8 (S8_K), 11 (E8P12), 12 (QTIP25), 13 (QTIP30).
 // W: [rows, K] row-major superblocks (K % 256 == 0).  x_q8: [N, K/64] Q8Blk.  out: [N, out_stride].
+// Automatically dispatches RDNA3/RDNA4 INT8 WMMA or LDS-tiled NT=16 dp4a for N >= 16 (STRATA_V2_DENSE_WMMA=0 disables WMMA).
 void odce8_dense_gemv_q8(const uint8_t* W, int code, int rows, int K,
                          const strata::ling32::gpu::Q8Blk* x_q8, int N,
                          float* out, int out_stride, bool accumulate, cudaStream_t s);
+
+// Runtime override for unit tests (`-1` auto/env, `0` force non-WMMA, `1` force WMMA when supported).
+void odce8_dense_set_wmma_override(int mode);
+bool odce8_dense_wmma_available(int device);
+
+// Hardware auto-detection + persistent disk auto-tune cache (%LOCALAPPDATA%\OctaQuanta\cache or $XDG_CACHE_HOME/octaquanta).
+// Runs a fast (~0.2-0.5s) micro-benchmark once per (GPU, CU count, active codecs, H, I) on cache miss; loads in <1 ms on hit.
+// Controlled by STRATA_V2_AUTOTUNE=auto|0|force and OCTAQUANTA_CACHE_DIR.
+void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, cudaStream_t s);
 
 // Dense GEMV/GEMM with float32 activations: codes 4 (S4_K), 8 (S8_K), 11 (E8P12), 12 (QTIP25), 13 (QTIP30).
 // W: [rows, K] row-major superblocks (K % 256 == 0).  x: [N, K] float32.  out: [N, out_stride].
@@ -71,6 +81,12 @@ void odce8_v2_moe_act_rht_q8(
     const float* gu_rot, const int8_t* signs_i,
     strata::ling32::gpu::Q8Blk* act_q8,
     int M_pairs, int moe_I, int act_type, cudaStream_t s);
+
+// Dense variant: separate gate_rot [N, I] and up_rot [N, I] -> fused inv_rht -> SiLU/GeGLU -> fwd_rht -> Q8Blk.
+void odce8_v2_dense_act_rht_q8(
+    const float* gate_rot, const float* up_rot, const int8_t* signs_i,
+    strata::ling32::gpu::Q8Blk* act_q8,
+    int N, int I, int act_type, cudaStream_t s);
 
 // Routed Down projection reading Section 4 expert slabs `[W_dn (H, moe_I)]`.
 void odce8_v2_moe_dn_q8(
