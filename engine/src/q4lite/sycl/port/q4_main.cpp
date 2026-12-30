@@ -47,7 +47,7 @@ using namespace strata::q4lite;
 namespace {
 
 struct Opts {
-    std::string model, ple, ple2, ple_io = "auto", ids_csv, ids_file, jobs, out, capture_dir, bench_ctx_csv;
+    std::string model, ple, ple2, ple_io = "auto", ids_csv, ids_file, jobs, prompts, out, capture_dir, bench_ctx_csv;
     std::string mtp_path, draft_kind, dflash2_path, draft_tap, loop_path, loop_coda = "auto", vision_path, vision_device = "auto";
     std::string eos_csv, expert_order = "strp";
     std::vector<std::string> image_paths, ignored;
@@ -112,6 +112,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--jobs") o.jobs = next();
+        else if (a == "--prompts") o.prompts = next();
         else if (a == "--out") o.out = next();
         else if (a == "--bench-ctx") o.bench_ctx_csv = next();
         else if (a == "--bench-gen") o.bench_gen = std::atoi(next());
@@ -451,6 +452,17 @@ int main(int argc, char** argv) {
     if (o.info && o.info_kv) {
         // Control quick capability probe (`strata-q4-lite --info <model> --kv`)
         if (!o.model.empty()) {
+            strata::artifact::StrataFileReader v2_probe;
+            std::string probe_err;
+            if (v2_probe.open(o.model, probe_err)) {
+                uint64_t sv = 0;
+                if (v2_probe.manifest_top_uint("schema_version", sv) && sv == 2) {
+                    v2_probe.close();
+                    std::printf("arch=strata_v2\nserve=1\n");
+                    return 0;
+                }
+                v2_probe.close();
+            }
             std::string err;
             Q4File f;
             if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -497,7 +509,7 @@ int main(int argc, char** argv) {
                 strata::v2::V2CliOpts v2o;
                 v2o.model = o.model;
                 v2o.ids_csv = o.ids_csv;
-                v2o.prompts = o.jobs;
+                v2o.prompts = o.prompts;
                 v2o.eos_csv = o.eos_csv;
                 v2o.gen = o.gen;
                 v2o.max_tokens = o.max_tokens;

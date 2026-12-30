@@ -39,25 +39,26 @@ inline float sy_act_fn(float g, float u, int act_type) {
 
 inline float sy_rope_freq(int idx, int rope_dim, double base, int scale_kind, float factor,
                           int orig_ctx, float low_f, float high_f, float beta_fast, float beta_slow) {
-    double inv_f = 1.0 / sycl::pow(base, static_cast<double>(2 * idx) / static_cast<double>(rope_dim));
+    float inv_f = 1.0f / sycl::pow(static_cast<float>(base), static_cast<float>(2 * idx) / static_cast<float>(rope_dim));
     if (scale_kind == 1 && factor > 1.0f) {
-        inv_f /= static_cast<double>(factor);
+        inv_f /= factor;
     } else if (scale_kind == 2 && factor > 1.0f && orig_ctx > 0) {
-        const double wavelen = 2.0 * 3.14159265358979323846 / inv_f;
-        const double low_w = static_cast<double>(orig_ctx) / static_cast<double>(low_f);
-        const double high_w = static_cast<double>(orig_ctx) / static_cast<double>(high_f);
-        if (wavelen > low_w) inv_f /= static_cast<double>(factor);
+        const float wavelen = 6.283185307179586f / inv_f;
+        const float low_w = static_cast<float>(orig_ctx) / low_f;
+        const float high_w = static_cast<float>(orig_ctx) / high_f;
+        if (wavelen > low_w) inv_f /= factor;
         else if (wavelen >= high_w) {
-            const double smooth = (static_cast<double>(orig_ctx) / wavelen - low_f) / (high_f - low_f);
-            inv_f = (1.0 - smooth) * inv_f / factor + smooth * inv_f;
+            const float smooth = (static_cast<float>(orig_ctx) / wavelen - low_f) / (high_f - low_f);
+            inv_f = (1.0f - smooth) * inv_f / factor + smooth * inv_f;
         }
     } else if (scale_kind == 3 && factor > 1.0f && orig_ctx > 0) {
-        const double low = (static_cast<double>(rope_dim) * sycl::log(static_cast<double>(orig_ctx) / (beta_fast * 6.283185307179586))) / (2.0 * sycl::log(base));
-        const double high = (static_cast<double>(rope_dim) * sycl::log(static_cast<double>(orig_ctx) / (beta_slow * 6.283185307179586))) / (2.0 * sycl::log(base));
-        const double ramp = sycl::clamp((static_cast<double>(idx) - low) / sycl::fmax(0.001, high - low), 0.0, 1.0);
-        inv_f = (inv_f / factor) * (1.0 - ramp) + inv_f * ramp;
+        const float log_base = sycl::log(static_cast<float>(base));
+        const float low = (static_cast<float>(rope_dim) * sycl::log(static_cast<float>(orig_ctx) / (beta_fast * 6.283185307179586f))) / (2.0f * log_base);
+        const float high = (static_cast<float>(rope_dim) * sycl::log(static_cast<float>(orig_ctx) / (beta_slow * 6.283185307179586f))) / (2.0f * log_base);
+        const float ramp = sycl::clamp((static_cast<float>(idx) - low) / sycl::fmax(0.001f, high - low), 0.0f, 1.0f);
+        inv_f = inv_f * (1.0f - ramp) + (inv_f / factor) * ramp;
     }
-    return static_cast<float>(inv_f);
+    return inv_f;
 }
 
 inline void sy_decode_s4k_8(const uint8_t* pl, int lane, float out8[8]) {
@@ -166,27 +167,37 @@ inline float sy_decode_dot_f32(const uint8_t* blk, int code, int lane,
     return acc * eff;
 }
 
-inline const uint8_t* sy_e8p12_tab_dev() {
-    static uint8_t* p = nullptr;
-    if (!p) {
+inline const uint8_t* sy_e8p12_tab_dev(cudaStream_t s = nullptr) {
+    static uint8_t* tabs[64] = {};
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (!tabs[dev]) {
         const auto& t = strata::q4lite::e8p12_tables();
         uint8_t host[2048 + 256];
         std::memcpy(host, t.tab, 2048);
         std::memcpy(host + 2048, t.par, 256);
-        p = sy::malloc_device<uint8_t>(2048 + 256);
-        sy::queue_of(nullptr).memcpy(p, host, sizeof(host)).wait();
+        void* p = nullptr;
+        (void)cudaMalloc(&p, sizeof(host));
+        tabs[dev] = static_cast<uint8_t*>(p);
+        sy::queue_of(s).memcpy(tabs[dev], host, sizeof(host)).wait();
     }
-    return p;
+    return tabs[dev];
 }
 
-inline const int8_t* sy_qtip_lut_dev() {
-    static int8_t* p = nullptr;
-    if (!p) {
+inline const int8_t* sy_qtip_lut_dev(cudaStream_t s = nullptr) {
+    static int8_t* luts[64] = {};
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (!luts[dev]) {
         const auto& l = strata::q4lite::qtip_tables();
-        p = sy::malloc_device<int8_t>(256);
-        sy::queue_of(nullptr).memcpy(p, l.lut, 256).wait();
+        void* p = nullptr;
+        (void)cudaMalloc(&p, 256);
+        luts[dev] = static_cast<int8_t*>(p);
+        sy::queue_of(s).memcpy(luts[dev], l.lut, 256).wait();
     }
-    return p;
+    return luts[dev];
 }
 
 inline void sy_kv_load_vec(const void* data, const uint16_t* sc, int slot, int nkv, int h, int hd, int kv_fmt, float* out) {
@@ -444,7 +455,20 @@ void mla_step(
                 const float e0 = kp[2 * i], e1 = kp[2 * i + 1];
                 kp[2 * i] = e0 * c - e1 * sn; kp[2 * i + 1] = e0 * sn + e1 * c;
             }
-            sy_kv_store_vec(lat_cache, lat_scale, pos, 1, 0, lat_d, kv_fmt, kvp);
+            if (kv_fmt == 1) {
+                float am0 = 0.0f, am1 = 0.0f;
+                for (int d = 0; d < R; ++d) am0 = sycl::fmax(am0, sycl::fabs(kvp[d]));
+                for (int d = 0; d < P; ++d) am1 = sycl::fmax(am1, sycl::fabs(kvp[R + d]));
+                const float s0 = am0 / 127.0f, inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+                const float s1 = am1 / 127.0f, inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+                lat_scale[size_t(pos) * 2 + 0] = sy_f32_to_fp16(s0);
+                lat_scale[size_t(pos) * 2 + 1] = sy_f32_to_fp16(s1);
+                int8_t* dst = static_cast<int8_t*>(lat_cache) + size_t(pos) * lat_d;
+                for (int d = 0; d < R; ++d) dst[d] = static_cast<int8_t>(sycl::clamp(static_cast<int>(sycl::rint(kvp[d] * inv0)), -127, 127));
+                for (int d = 0; d < P; ++d) dst[R + d] = static_cast<int8_t>(sycl::clamp(static_cast<int>(sycl::rint(kvp[R + d] * inv1)), -127, 127));
+            } else {
+                sy_kv_store_vec(lat_cache, lat_scale, pos, 1, 0, lat_d, kv_fmt, kvp);
+            }
         }
     });
     sy::queue_of(s).parallel_for(sycl::range<2>(n * nh, R), [=](sycl::id<2> id) {
@@ -461,11 +485,19 @@ void mla_step(
         const int pos = d_pos[0] + t;
         const float* qa = q_abs + (size_t(t) * nh + h) * R;
         const float* qp = q + (size_t(t) * nh + h) * q_hd + nope;
-        float lbuf[768], obuf[512];
+        float lbuf[1280], obuf[1024];
         for (int r = 0; r < R; ++r) obuf[r] = 0.0f;
         float mx = -INFINITY, lsum = 0.0f;
         for (int p = 0; p <= pos; ++p) {
-            sy_kv_load_vec(lat_cache, lat_scale, p, 1, 0, lat_d, kv_fmt, lbuf);
+            if (kv_fmt == 1) {
+                const int8_t* src = static_cast<const int8_t*>(lat_cache) + size_t(p) * lat_d;
+                const float s0 = sy_fp16_to_f32(lat_scale[size_t(p) * 2 + 0]);
+                const float s1 = sy_fp16_to_f32(lat_scale[size_t(p) * 2 + 1]);
+                for (int d = 0; d < R; ++d) lbuf[d] = static_cast<float>(src[d]) * s0;
+                for (int d = 0; d < P; ++d) lbuf[R + d] = static_cast<float>(src[R + d]) * s1;
+            } else {
+                sy_kv_load_vec(lat_cache, lat_scale, p, 1, 0, lat_d, kv_fmt, lbuf);
+            }
             float sc = 0.0f;
             for (int r = 0; r < R; ++r) sc = sycl::fma(qa[r], lbuf[r], sc);
             for (int d = 0; d < P; ++d) sc = sycl::fma(qp[d], lbuf[R + d], sc);
@@ -496,7 +528,12 @@ void mla_step(
 
 namespace strata::q4lite::gpu {
 
-bool dense_odce8_init(int) { (void)sy_e8p12_tab_dev(); (void)sy_qtip_lut_dev(); return true; }
+bool dense_odce8_init(int dev) {
+    (void)cudaSetDevice(dev);
+    (void)sy_e8p12_tab_dev(nullptr);
+    (void)sy_qtip_lut_dev(nullptr);
+    return true;
+}
 void odce8_dense_set_wmma_override(int) {}
 bool odce8_dense_wmma_available(int) { return false; }
 void odce8_dense_autotune_or_load(int dev, uint32_t, int, int, cudaStream_t) { dense_odce8_init(dev); }
@@ -505,8 +542,8 @@ void odce8_dense_gemv_q8(const uint8_t* W, int code, int rows, int K,
                          const strata::ling32::gpu::Q8Blk* x_q8, int N,
                          float* out, int out_stride, bool accumulate, cudaStream_t s) {
     if (rows <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) return;
-    const uint8_t* e12 = sy_e8p12_tab_dev();
-    const int8_t* lut = sy_qtip_lut_dev();
+    const uint8_t* e12 = sy_e8p12_tab_dev(s);
+    const int8_t* lut = sy_qtip_lut_dev(s);
     const int nsb = K >> 8, k_q8 = K >> 6, sbb = strata::q4lite::sb_bytes(code);
     const size_t n_sg = (rows + 3) / 4;
     sy::queue_of(s).parallel_for(
@@ -530,8 +567,8 @@ void odce8_dense_gemv_f32(const uint8_t* W, int code, int rows, int K,
                           const float* x, int N,
                           float* out, int out_stride, bool accumulate, cudaStream_t s) {
     if (rows <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) return;
-    const uint8_t* e12 = sy_e8p12_tab_dev();
-    const int8_t* lut = sy_qtip_lut_dev();
+    const uint8_t* e12 = sy_e8p12_tab_dev(s);
+    const int8_t* lut = sy_qtip_lut_dev(s);
     const int nsb = K >> 8, sbb = strata::q4lite::sb_bytes(code);
     const size_t n_sg = (rows + 3) / 4;
     sy::queue_of(s).parallel_for(
@@ -643,28 +680,66 @@ void odce8_v2_dense_act_rht_q8(const float* gate_rot, const float* up_rot, const
 }
 
 void odce8_v2_moe_router(const float* logits, const float* exp_bias, int N, int E, int top_k,
-                         int router_type, int norm_topk_prob, float w_scale, int, int,
+                         int router_type, int norm_topk_prob, float w_scale, int n_group, int topk_group,
                          int32_t* out_ids, float* out_wts, cudaStream_t s) {
+    if (N <= 0 || E <= 0 || E > 512 || top_k <= 0 || n_group > 64) return;
     sy::queue_of(s).parallel_for(sycl::range<1>(N), [=](sycl::id<1> id) {
         const int tok = static_cast<int>(id[0]);
         const float* lg = logits + size_t(tok) * E;
-        float mx = -INFINITY, sum = 0.0f;
-        for (int e = 0; e < E; ++e) mx = sycl::fmax(mx, lg[e]);
-        for (int e = 0; e < E; ++e) sum += sycl::exp(lg[e] - mx);
-        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        float probs[512], sel[512];
+        if (router_type == 1) {
+            for (int e = 0; e < E; ++e) {
+                const float p = 1.0f / (1.0f + sycl::exp(-lg[e]));
+                probs[e] = p;
+                sel[e] = exp_bias ? (p + exp_bias[e]) : p;
+            }
+        } else {
+            float mx = -INFINITY, sum = 0.0f;
+            for (int e = 0; e < E; ++e) mx = sycl::fmax(mx, lg[e]);
+            for (int e = 0; e < E; ++e) { const float ex = sycl::exp(lg[e] - mx); probs[e] = ex; sum += ex; }
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            for (int e = 0; e < E; ++e) {
+                const float p = probs[e] * inv;
+                probs[e] = p;
+                sel[e] = exp_bias ? (p + exp_bias[e]) : p;
+            }
+        }
+        if (n_group > 1 && topk_group > 0 && topk_group < n_group && (E % n_group) == 0) {
+            const int epg = E / n_group;
+            float gs[64];
+            for (int g = 0; g < n_group; ++g) {
+                float t1 = -INFINITY, t2 = -INFINITY;
+                for (int j = 0; j < epg; ++j) {
+                    const float v = sel[g * epg + j];
+                    if (v > t1) { t2 = t1; t1 = v; }
+                    else if (v > t2) { t2 = v; }
+                }
+                gs[g] = (router_type == 1 && epg > 1) ? (t1 + t2) : t1;
+            }
+            uint64_t keep_mask = 0;
+            for (int k = 0; k < topk_group; ++k) {
+                float bv = -INFINITY; int bi = 0;
+                for (int g = 0; g < n_group; ++g) {
+                    if ((keep_mask & (1ull << g)) == 0 && gs[g] > bv) { bv = gs[g]; bi = g; }
+                }
+                keep_mask |= (1ull << bi);
+            }
+            for (int g = 0; g < n_group; ++g) {
+                if ((keep_mask & (1ull << g)) == 0) {
+                    for (int j = 0; j < epg; ++j) sel[g * epg + j] = -INFINITY;
+                }
+            }
+        }
         float wsum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
             float bv = -INFINITY; int bi = 0;
             for (int e = 0; e < E; ++e) {
-                bool used = false;
-                for (int j = 0; j < k; ++j) if (out_ids[tok * top_k + j] == e) { used = true; break; }
-                const float sc = (router_type == 1) ? (1.0f / (1.0f + sycl::exp(-lg[e])) + (exp_bias ? exp_bias[e] : 0.0f)) : lg[e];
-                if (!used && sc > bv) { bv = sc; bi = e; }
+                if (sel[e] > bv || (sel[e] == bv && e < bi)) { bv = sel[e]; bi = e; }
             }
+            sel[bi] = -INFINITY;
             out_ids[tok * top_k + k] = bi;
-            const float pv = (router_type == 1) ? (1.0f / (1.0f + sycl::exp(-lg[bi]))) : (sycl::exp(lg[bi] - mx) * inv);
-            out_wts[tok * top_k + k] = pv;
-            wsum += pv;
+            out_wts[tok * top_k + k] = probs[bi];
+            wsum += probs[bi];
         }
         const float wn = (norm_topk_prob && wsum > 0.0f) ? (w_scale / wsum) : w_scale;
         for (int k = 0; k < top_k; ++k) out_wts[tok * top_k + k] *= wn;
@@ -674,8 +749,8 @@ void odce8_v2_moe_router(const float* logits, const float* exp_bias, int N, int 
 void odce8_v2_moe_gu_q8(const uint8_t* slab_base, const V2ExpertDesc* descs, uint32_t,
                         const int32_t* topk_ids, const strata::ling32::gpu::Q8Blk* x_q8,
                         int N, int top_k, int H, int moe_I, float* gu_rot_out, cudaStream_t s) {
-    const uint8_t* e12 = sy_e8p12_tab_dev();
-    const int8_t* lut = sy_qtip_lut_dev();
+    const uint8_t* e12 = sy_e8p12_tab_dev(s);
+    const int8_t* lut = sy_qtip_lut_dev(s);
     const int M = 2 * moe_I, nsb = H >> 8, k_q8 = H >> 6, pairs = N * top_k;
     const size_t n_sg = (M + 3) / 4;
     sy::queue_of(s).parallel_for(
@@ -746,8 +821,8 @@ void odce8_v2_moe_act_rht_q8(const float* gu_rot, const int8_t* signs_i,
 void odce8_v2_moe_dn_q8(const uint8_t* slab_base, const V2ExpertDesc* descs, uint32_t,
                         const int32_t* topk_ids, const strata::ling32::gpu::Q8Blk* act_q8,
                         int N, int top_k, int H, int moe_I, float* dn_rot_out, cudaStream_t s) {
-    const uint8_t* e12 = sy_e8p12_tab_dev();
-    const int8_t* lut = sy_qtip_lut_dev();
+    const uint8_t* e12 = sy_e8p12_tab_dev(s);
+    const int8_t* lut = sy_qtip_lut_dev(s);
     const int nsb = moe_I >> 8, k_q8 = moe_I >> 6, pairs = N * top_k;
     const size_t n_sg = (H + 3) / 4;
     sy::queue_of(s).parallel_for(

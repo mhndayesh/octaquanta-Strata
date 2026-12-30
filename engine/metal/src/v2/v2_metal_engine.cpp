@@ -91,6 +91,11 @@ bool load_mat(mtl::Context& ctx,
               std::string& err) {
     const auto* ti = man.find_tensor(w_name);
     if (!ti) { err = "v2 metal missing tensor: " + w_name; return false; }
+    if (ti->code != -1 && ti->code != 0 && ti->code != 4 && ti->code != 8 &&
+        ti->code != 11 && ti->code != 12 && ti->code != 13) {
+        err = "v2 metal unsupported tensor code " + std::to_string(ti->code) + " for " + w_name;
+        return false;
+    }
     out = V2MetalMatrix{};
     out.code = ti->code;
     out.rows = static_cast<int>(ti->shape[0]);
@@ -164,9 +169,7 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
     strata::artifact::StrataFileReader reader;
     if (!reader.open(path, err)) return false;
 
-    std::string mjson;
-    if (!reader.manifest_json(mjson, err)) return false;
-    if (!strata::v2::parse_v2_manifest(mjson, man_, err)) return false;
+    if (!strata::v2::parse_v2_manifest(reader.manifest_json(), man_, err)) return false;
     if (man_.arch.attn_type != "gqa") {
         err = "v2 metal runtime currently supports Dense GQA (attn_type=gqa); got " + man_.arch.attn_type;
         return false;
@@ -175,9 +178,13 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
         err = "v2 metal runtime currently supports Dense models (is_moe=false)";
         return false;
     }
+    if (man_.arch.head_dim <= 0 || man_.arch.head_dim > 256) {
+        err = "v2 metal runtime supports head_dim in [1, 256]; got " + std::to_string(man_.arch.head_dim);
+        return false;
+    }
 
-    uint64_t sec1_off = 0, sec1_sz = 0;
-    if (!reader.section_span(1, sec1_off, sec1_sz)) {
+    const uint64_t sec1_off = reader.header().sections[1].file_offset;
+    if (reader.header().sections[1].byte_length == 0) {
         err = "v2 model missing section 1 (weights)";
         return false;
     }
@@ -187,7 +194,7 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
     for (const auto& t : man_.trunk_tensors) {
         const std::string pfx = "odce8.rht_signs.";
         if (t.name.rfind(pfx, 0) == 0) {
-            const int dim = std::atoi(t.name.c_str() + pfx.size());
+            const int dim = static_cast<int>(std::strtol(t.name.c_str() + pfx.size(), nullptr, 10));
             if (dim > 0) {
                 mtl::Buffer sb;
                 if (!upload_tensor(ctx_, reader, sec1_off, t, false, sb, err)) return false;
@@ -205,6 +212,7 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
     if (a.tie_word_embeddings || !man_.find_tensor("output.weight")) {
         lm_head_tied_ = true;
     } else {
+        lm_head_tied_ = false;
         if (!load_mat(ctx_, reader, sec1_off, man_, "output.weight", "", true, lm_head_, err)) return false;
     }
 
@@ -298,7 +306,13 @@ void V2MetalEngine::encode_linear_(std::vector<mtl::Dispatch>& ds, const V2Metal
             src = &x_rot;
         }
     }
-    if (m.code == 0) {
+    if (m.code == -1) {
+        ds.push_back({&p_f32_lin_,
+                      {mtl::Arg::B(m.buf), mtl::Arg::B(*src), mtl::Arg::B(out),
+                       mtl::Arg::V<int32_t>(m.rows), mtl::Arg::V<int32_t>(m.cols), mtl::Arg::V<int32_t>(n)},
+                      {static_cast<uint32_t>((m.rows + 3) / 4), static_cast<uint32_t>(n), 1},
+                      {128, 1, 1}});
+    } else if (m.code == 0) {
         ds.push_back({&p_f16_lin_,
                       {mtl::Arg::B(m.buf), mtl::Arg::B(*src), mtl::Arg::B(out),
                        mtl::Arg::V<int32_t>(m.rows), mtl::Arg::V<int32_t>(m.cols), mtl::Arg::V<int32_t>(n)},
@@ -321,6 +335,16 @@ void V2MetalEngine::encode_linear_(std::vector<mtl::Dispatch>& ds, const V2Metal
                       {static_cast<uint32_t>((m.rows + 3) / 4), static_cast<uint32_t>((n + nt - 1) / nt), 1},
                       {128, 1, 1}});
     }
+    if (m.use_rht) {
+        auto it_out = rht_signs_.find(m.rows);
+        if (it_out != rht_signs_.end() && (m.rows % 256) == 0) {
+            ds.push_back({&p_rht_b256_,
+                          {mtl::Arg::B(out), mtl::Arg::B(it_out->second), mtl::Arg::B(out),
+                           mtl::Arg::V<int32_t>(m.rows), mtl::Arg::V<int32_t>(1)},
+                          {static_cast<uint32_t>(m.rows / 256), static_cast<uint32_t>(n), 1},
+                          {256, 1, 1}});
+        }
+    }
     if (m.bias.handle) {
         const int tot = n * m.rows;
         ds.push_back({&p_add_bias_,
@@ -342,6 +366,12 @@ bool V2MetalEngine::forward(const std::vector<int>& ids, std::vector<float>& log
         return false;
     }
     const auto& a = man_.arch;
+    for (int id : ids) {
+        if (id < 0 || id >= a.vocab_size) {
+            err = "v2 metal token id out of range: " + std::to_string(id);
+            return false;
+        }
+    }
     const int H = a.hidden_size;
     const int Q = a.n_heads * a.head_dim;
     const int I = a.intermediate_size;
@@ -496,9 +526,9 @@ int run_v2_metal_cli(int argc, char** argv) {
         auto next = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--model") model = next();
         else if (a == "--ids") ids_csv = next();
-        else if (a == "--gen") gen = std::atoi(next());
-        else if (a == "--max-ctx") max_ctx = std::atoi(next());
-        else if (a == "--max-tokens" || a == "--chunk") max_tokens = std::atoi(next());
+        else if (a == "--gen") gen = static_cast<int>(std::strtol(next(), nullptr, 10));
+        else if (a == "--max-ctx") max_ctx = static_cast<int>(std::strtol(next(), nullptr, 10));
+        else if (a == "--max-tokens" || a == "--chunk") max_tokens = static_cast<int>(std::strtol(next(), nullptr, 10));
         else if (a == "--kv") kv = next();
         else if (a == "--info") info = true;
     }
@@ -538,9 +568,11 @@ int run_v2_metal_cli(int argc, char** argv) {
     std::vector<int> out;
     for (int i = 0; i < gen; ++i) {
         out.push_back(next_tok);
-        if (!eng.forward({next_tok}, logits, &next_tok, err)) {
-            std::fprintf(stderr, "strata-v2-metal decode: %s\n", err.c_str());
-            return 1;
+        if (i + 1 < gen) {
+            if (!eng.forward({next_tok}, logits, &next_tok, err)) {
+                std::fprintf(stderr, "strata-v2-metal decode: %s\n", err.c_str());
+                return 1;
+            }
         }
     }
     for (size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? "," : "", out[i]);

@@ -30,7 +30,7 @@ inline float v2_rope_freq(int idx, int rope_dim, V2RopeArgs rp) {
         const float low = (float(rope_dim) * log(float(rp.orig_ctx) / (rp.beta_fast * 6.283185307179586f))) / (2.0f * log(rp.base));
         const float high = (float(rope_dim) * log(float(rp.orig_ctx) / (rp.beta_slow * 6.283185307179586f))) / (2.0f * log(rp.base));
         const float ramp = clamp((float(idx) - low) / max(0.001f, high - low), 0.0f, 1.0f);
-        inv_f = (inv_f / rp.factor) * (1.0f - ramp) + inv_f * ramp;
+        inv_f = inv_f * (1.0f - ramp) + (inv_f / rp.factor) * ramp;
     }
     return inv_f;
 }

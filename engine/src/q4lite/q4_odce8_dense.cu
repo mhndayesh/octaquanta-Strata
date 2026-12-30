@@ -68,6 +68,16 @@ bool dense_wmma_enabled(int dev) {
     return env_on != 0;
 }
 
+#if !defined(STRATA_USE_HIP)
+__global__ void k_dense_cuda_imma_probe(int* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = 1;
+#else
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = 0;
+#endif
+}
+#endif
+
 int dense_cuda_imma_arch(int dev) {
 #if !defined(STRATA_USE_HIP)
     static int cache[64] = {};
@@ -76,7 +86,23 @@ int dense_cuda_imma_arch(int dev) {
     cudaDeviceProp p{};
     if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return 0;
     const int arch = p.major * 10 + p.minor;
-    cache[dev] = (arch > 0) ? arch : -1;
+    if (arch < 75) {
+        cache[dev] = (arch > 0) ? arch : -1;
+        return cache[dev];
+    }
+    int* d_flag = nullptr;
+    int h_flag = 0;
+    if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
+        k_dense_cuda_imma_probe<<<1, 1>>>(d_flag);
+        if (cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            h_flag = 0;
+        }
+        (void)cudaFree(d_flag);
+    } else {
+        (void)cudaGetLastError();
+    }
+    cache[dev] = (h_flag == 1) ? arch : -1;
     return cache[dev];
 #else
     (void)dev;
@@ -907,13 +933,18 @@ void launch_dense_imma_cfg(const uint8_t* W, int rows, int K,
     constexpr size_t kLut = d_lut_bytes<C, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set{false};
+    static std::atomic<bool> attr_set[64]{};
     if constexpr (kSmem > 48 * 1024) {
-        if (!attr_set.load(std::memory_order_relaxed)) {
-            (void)cudaFuncSetAttribute(
-                reinterpret_cast<const void*>(k_odce8_dense_imma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
-            attr_set.store(true, std::memory_order_relaxed);
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+                const cudaError_t ae = cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(k_odce8_dense_imma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+                if (ae == cudaSuccess) {
+                    attr_set[dev].store(true, std::memory_order_relaxed);
+                }
+            }
         }
     }
     const dim3 grid(static_cast<unsigned>((rows + BM - 1) / BM), static_cast<unsigned>((N + BN - 1) / BN), 1u);
@@ -947,12 +978,17 @@ void launch_dense_wmma_cfg(const uint8_t* W, int rows, int K,
     constexpr size_t kLut = d_lut_bytes<C, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (kGChunk * BN * 72) + (4 * BM + kGChunk * BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "LDS exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set{false};
+    static std::atomic<bool> attr_set[64]{};
     if constexpr (kSmem > 48 * 1024) {
-        if (!attr_set.load(std::memory_order_relaxed)) {
-            (void)cudaFuncSetAttribute(k_odce8_dense_wmma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
-            attr_set.store(true, std::memory_order_relaxed);
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+                const cudaError_t ae = cudaFuncSetAttribute(k_odce8_dense_wmma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>,
+                                                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+                if (ae == cudaSuccess) {
+                    attr_set[dev].store(true, std::memory_order_relaxed);
+                }
+            }
         }
     }
     const dim3 grid(static_cast<unsigned>((rows + BM - 1) / BM),

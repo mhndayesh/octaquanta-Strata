@@ -1911,7 +1911,11 @@ bool V2Engine::forward(const int* ids_host, int n, float* logits_out, std::strin
 
     // HIP/CUDA Graph capture for N == 1 greedy decode (zero Python/host kernel-launch overhead)
     const bool env_no_graph = (std::getenv("STRATA_V2_NO_GRAPH") && std::getenv("STRATA_V2_NO_GRAPH")[0] == '1');
+#if defined(STRATA_USE_SYCL)
+    const bool can_graph = false;
+#else
     const bool can_graph = opts_.use_graphs && !env_no_graph && !graph_failed_ && (n == 1) && want_argmax && !want_logits;
+#endif
 
     if (can_graph) {
         if (!decode_graph_exec_) {
