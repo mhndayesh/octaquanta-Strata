@@ -54,11 +54,11 @@ All Tier 2 (`v5`) `.strata v1.1` models are produced by `OctaQuanta` (`build_qwe
 
 | Platform / Vendor | Backend Path | Architectures | Codes `9/10` | Codes `11/12/13` | `RHT` + `odce8_moe_act` | Status on This Host |
 |---|---|---|:---:|:---:|:---:|---|
-| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–T `ALL PASS`, `0.000000e+00` diff, `14/14` MTP parity, `ple_q4_0_dequant bit_mismatch=0`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K** 1× GPU; `3,140 pp512 / 186.1 t/s` Ultra 2× GPU) |
+| **AMD ROCm/HIP** | `engine/src/q4lite/` (`Q4LITE_HIP=ON`) | `gfx906`..`gfx1201` (CDNA, RDNA1/2/3/3.5/4) | ✅ | ✅ (S-003 LDS/const + `S4_K`) | ✅ | **LIVE-VERIFIED** on RX 9070 XT (`gfx1201`, Tests A–U `ALL PASS`, `0.000000e+00` diff, `14/14` MTP parity, `ple_q4_0_dequant bit_mismatch=0`, `T-031` Dense WMMA `48.4 TFLOPS`, `T-032` host-emulated `cuda_imma+cv`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K** 1× GPU; `3,140 pp512 / 186.1 t/s` Ultra 2× GPU) |
 | **x86-64 CPU (Offload)** | `q4_moe_cpu.cpp`, `q4_moe_cpu_avx2.cpp`, `q4_moe_cpu_rdna23_avx512.cpp` | Scalar, AVX2, AVX-512 | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **LIVE-VERIFIED** (`q4_specmoeoff_cpu_test` + `Test K` `0.000000e+00` decode parity) |
-| **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (portable `s8_dp4a`/`__popc`) | ✅ | **CODE-AUDITED / CI-READY** *(`nvcc` not installed locally)* |
-| **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST C++20 PARITY VERIFIED + STATIC-AUDITED** *(`icx` not installed locally)* |
-| **Apple Silicon Metal** | `engine/metal/` (`sk_codes.metal`, `q4m_moe.metal`, `q4m_mm.metal`) | M1–M5 (Apple GPU + Neural Accel.) | ✅ (pure-MSL exact E8) | ✅ (`E8P12_TAB`, `QTIP_LUT`) | ✅ (`q4m_odce8_rht`, `q4m_odce8_moe_act`) | **REF PARITY VERIFIED + STATIC-AUDITED** *(requires macOS Xcode Metal toolchain)* |
+| **NVIDIA CUDA** | `engine/src/q4lite/` (`Q4LITE_HIP=OFF`) | `sm_60`..`sm_120a` (Pascal..Blackwell) | ✅ (`k_tc8`, `k_gemv`, `k_grouped`) | ✅ (INT8 IMMA `sm_75+` + `s8_dp4a`/`__popc`) | ✅ | **HOST-EMULATED PARITY VERIFIED & CI-WIRED** *(`STRATA_V2_CUDA_IMMA=0` to force `dp4a`; awaiting community hardware validation)* |
+| **Intel Arc SYCL** | `engine/src/q4lite/sycl/port/` (`Q4LITE_SYCL=ON`) | `intel_gpu_bmg_g31/g21`, `lnl_m`, `ptl_h/u`, `pvc`, `spir64` | ✅ (SG32 + Xe2 XMX) | ✅ (`.strata v2` `q4_sy_v2.cpp`, USM `g_e8p12_dev`/`g_qtip_dev`) | ✅ (SYCL `local_accessor`) | **HOST-EMULATED PARITY VERIFIED & CI-WIRED** *(awaiting community hardware validation)* |
+| **Apple Silicon Metal** | `engine/metal/` (`sk_codes.metal`, `q4m_moe.metal`, `q4m_mm.metal`, standalone `strata-v2-metal` / `v2_odce8.metal`) | M1–M5 (Apple GPU + Neural Accel.) | ✅ (pure-MSL exact E8) | ✅ (`E8P12_TAB`, `QTIP_LUT`, no `metal-cpp` required for `v2`) | ✅ (`q4m_odce8_rht`, `q4m_odce8_moe_act`) | **HOST-EMULATED PARITY VERIFIED & CI-WIRED** *(awaiting community hardware validation)* |
 | **ARM64 CPU** | `q4_moe_cpu.cpp` | NEON / scalar | ✅ | ✅ | ✅ (`odce8_rht_cpu`) | **PORTABLE C++20** *(no ARM intrinsics required)* |
 
 ---
@@ -125,6 +125,7 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | `STRATA_Q4_PLE_ASYNC` | **`1`** *(auto ON; `0`=off)* | Async single-thread `PleBgWorker` prefetch for `N >= 32` prefill chunks (`T-030`) |
 | `STRATA_Q4_PLE_RAW` | **`1`** *(auto ON; `0`=off)* | Compact `Q4_0` raw PLE H2D (`72 B/row` vs `512 B/row` FP32) + GPU `k_ple_q4_0_dequant`; auto-disabled when `STRATA_PLE_CHECK` is non-zero (`T-030`) |
 | `STRATA_V2_AUTOTUNE` | **`auto`** | `.strata v2` Dense hardware auto-tuner (`auto` \| `0` \| `force`); persists `strata_v2_v3_*.cfg` profiles (`T-031`) |
+| `STRATA_V2_CUDA_IMMA` | **`1`** *(on `sm_75+`)* | Enables NVIDIA Tensor Core INT8 IMMA GEMM dispatch for `.strata v2` (`T-032`). Set `0` to force `dp4a` |
 | `OCTAQUANTA_CACHE_DIR` | platform default | Override persistent AutoTune cache directory (`%LOCALAPPDATA%\OctaQuanta\cache` on Windows, `$XDG_CACHE_HOME/octaquanta` on Linux/macOS) |
 | `STRATA_Q4_GRAPH` | **`0`** | HIP Graph capture (diverges at token 2 on `odce8_rht` — keep `0`) |
 
@@ -170,7 +171,7 @@ Canonical all-7 benchmark & 3K/8K/16K context audit (`OctaQuanta/audits/t030_all
 
 ## 7. Multi-Architecture `.strata v2` (`schema_version = 2`)
 
-In addition to Qwen4-35B-A3B (`.strata v1.1`), `strata-q4-lite` on **CUDA and ROCm/HIP** automatically detects and executes generic **`.strata v2`** transformer files (`schema_version = 2`) produced by `OctaQuanta`'s unified streaming quantizer (`python -m octaquanta.quantize_model`). Intel SYCL and Apple Metal backends carry the Block-256 RHT kernel support.
+In addition to Qwen4-35B-A3B (`.strata v1.1`), `strata-q4-lite` on **CUDA/IMMA (`sm_75+`, `STRATA_V2_CUDA_IMMA=0`), ROCm/HIP, and Intel Arc SYCL (`q4_sy_v2.cpp`)** — plus the standalone Apple Silicon Metal runner **`strata-v2-metal`** (`v2_odce8.metal`, no `metal-cpp` required) — automatically detects and executes generic **`.strata v2`** transformer files (`schema_version = 2`) produced by `OctaQuanta`'s unified streaming quantizer (`python -m octaquanta.quantize_model`). *AMD RDNA4 (`gfx1201`) is live-verified; NVIDIA IMMA, Intel SYCL, and Apple Metal are host-emulated parity verified & CI-wired.*
 
 ### Supported Architecture Families
 | Category | Families | Attention | FFN / Routing | Notes |

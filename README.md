@@ -57,10 +57,10 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–T `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, `ple_q4_0_dequant`, & `hc_read_fused_fn` `14/14` MTP parity; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K**) |
-| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **CI-ready** (`.strata v1.1` & `.strata v2`, unified prefill + `codes 4, 9..13` + Block-256 RHT wired) |
-| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **CI-ready** (`codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act` + Block-256 RHT) |
-| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **CI-ready** (`codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*` + Block-256 RHT) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–U `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, `ple_q4_0_dequant`, `hc_read_fused_fn` `14/14` MTP parity, `T-031` Dense WMMA `48.4 TFLOPS`, & `T-032` host-emulated `cuda_imma+cv`; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K**) |
+| **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **Host-emulated parity verified & CI-wired** (`.strata v1.1` & `.strata v2`, Tensor Core INT8 IMMA on `sm_75..sm_120` with `STRATA_V2_CUDA_IMMA=0` override, unified prefill + `codes 4, 9..13` + Block-256 RHT; awaiting community hardware validation) |
+| **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **Host-emulated parity verified & CI-wired** (`.strata v2` SYCL dispatch `q4_sy_v2.cpp` + `codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act` + Block-256 RHT; awaiting community hardware validation) |
+| **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **Host-emulated parity verified & CI-wired** (standalone `strata-v2-metal` / `v2_odce8.metal`, no `metal-cpp` required + `codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*` + Block-256 RHT; awaiting community hardware validation) |
 | **x86-64 / ARM64 CPU Offload** | AVX2 / AVX-512 SpecMoEOff++ & portable C++20 | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00` on x86-64) |
 
 ---
