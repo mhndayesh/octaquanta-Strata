@@ -79,6 +79,8 @@ Measured live with zero manual `STRATA_*` env vars (`T-030` / `v0.4.2`, 9-arch f
 
 ### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-031` / `v0.5.0`)
 
+**Hugging Face Repo:** [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) · **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache 2.0)
+
 Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, 1× RX 9070 XT 16 GB, `gfx1201`) with RDNA3/4 Dense INT8 WMMA (up to **`48.4 TFLOPS`**), `BK=16` tiled GQA prefill, fused Dense FFN (`k_odce8_v2_dense_act_rht_q8`), zero-LDS direct decode GEMV, persistent AutoTune v3 cache (`STRATA_V2_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`), **`5/5 graph_parity_64: True`**, and **zero Qwen4 `v1.1` MoE edits**. Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
 
 | Variant (`.strata v2`) | Size (GiB) | WikiText-2 `60×512` PPL | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) |
@@ -100,16 +102,22 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, 1× RX 907
 ### 1. Download a Model Variant
 
 ```bash
+# Flagship MoE (Qwen4-35B-A3B .strata v1.1)
 hf download mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata \
   --include "qwen4_v5_mix_e8p12_qtip30.strata" \
   --include "Qwen4-35B-A3B-PLE-Q4_0.gguf" \
   --include "Qwen4-35B-A3B-MTP.strata" \
   --local-dir ./Qwen4-35B-A3B-OctaQuanta-Strata
+
+# Dense 30B (Muse-Glimmer-1.5-30B .strata v2 — no PLE/MTP needed)
+hf download mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata \
+  --include "muse15_e8p12.strata" \
+  --local-dir ./Muse-Glimmer-1.5-30B-OctaQuanta-Strata
 ```
 
 ### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-**Windows 9-Arch ROCm Prebuilt (`v0.4.2`):** Download **`octaquanta-strata-v0.4.2-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.4.2`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.4.2)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+**Windows 9-Arch ROCm Prebuilt (`v0.5.0`):** Download **`octaquanta-strata-v0.5.0-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.0)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
 
 See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
@@ -127,6 +135,10 @@ cmake -S engine/src/q4lite/sycl/port -B build-q4lite-sycl -G Ninja \
   -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx \
   -DQ4LITE_SYCL=ON -DQ4LITE_SYCL_TARGETS=intel_gpu_bmg_g31
 cmake --build build-q4lite-sycl --target strata-q4-lite -j
+
+# Apple Silicon Metal (standalone .strata v2 runner, no metal-cpp required)
+cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-metal --target strata-v2-metal -j
 ```
 
 ### 3. Run
@@ -167,8 +179,8 @@ cmake --build build-q4lite-sycl --target strata-q4-lite -j
 
 ## Companion Repositories
 
-- **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)
-- **GGUF Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF)
+- **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) · [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata)
+- **GGUF Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) · [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF)
 - **Models Collection (Hugging Face):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)
 - **Quantization & Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta)
 - **`llama.cpp` Fork (GGUF + Prebuilt Releases):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
