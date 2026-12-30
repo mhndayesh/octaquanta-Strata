@@ -1,6 +1,6 @@
 # OctaQuanta (`ODCE8`) — Strata Fork
 
-![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF Strata Models](https://img.shields.io/badge/Hugging%20Face-Strata%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF GGUF Models](https://img.shields.io/badge/Hugging%20Face-GGUF%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub llama.cpp Fork](https://img.shields.io/badge/GitHub-octaquanta--llama.cpp-181717?logo=github)](https://github.com/mhndayesh/octaquanta-llama.cpp)
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![HF Qwen4 GGUF](https://img.shields.io/badge/HF-Qwen4--35B%20GGUF-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Qwen4 Strata](https://img.shields.io/badge/HF-Qwen4--35B%20Strata-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF Muse-1.5 GGUF](https://img.shields.io/badge/HF-Muse--1.5--30B%20GGUF-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF) [![HF Muse-1.5 Strata](https://img.shields.io/badge/HF-Muse--1.5--30B%20Strata-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub llama.cpp Fork](https://img.shields.io/badge/GitHub-octaquanta--llama.cpp-181717?logo=github)](https://github.com/mhndayesh/octaquanta-llama.cpp)
 
 ![OctaQuanta (ODCE8) Tier 2 v5](assets/benchmarks/octaquanta_v5_hero.png)
 
@@ -14,7 +14,7 @@
 
 Community fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`odce8-q4lite` branch) adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit E8 Voronoi lattice (`codes 9 & 10`), **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`code 11`) + **QTIP TCQ** (`codes 12 & 13`, `2.5` & `3.0 bpw`), and 4-bit **`S4_K`** (`code 4`) — across **both** multi-architecture **`.strata v2` (`schema_version=2`)** models (**Dense, MoE, and DeepSeek MLA** with Block-256 RHT, GeGLU, and HIP/CUDA Graph capture) and **`.strata v1.1`** (`Qwen4-35B-A3B`). Includes matrix-free Kronecker `RHT`, bit-exact 5-bit packed hot-expert VRAM caching, `S-003` LDS/16-bit QTIP kernels, `S-004` tiered `lm_head`, `S-005` `Q4-MALL` MTP(2) draft head, and Windows-safe 2-GPU whole-layer pipelining.
 
-> **Compatibility Notice:** OctaQuanta `.strata v1.1` and `.strata v2` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF).
+> **Compatibility Notice:** OctaQuanta `.strata v1.1` and `.strata v2` files require **this fork (`mhndayesh/octaquanta-Strata`, `odce8-q4lite` branch)** — they are **not** compatible with stock upstream Strata, stock `llama.cpp`, or stock LM Studio. For GGUF models, use [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp) and the GGUF repos in [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) ([`Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) · [`Muse-Glimmer-1.5-30B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF)).
 
 ---
 
@@ -48,6 +48,22 @@ Download **one `.strata` variant** plus the shared **`Qwen4-35B-A3B-PLE-Q4_0.ggu
 | **`qwen4_v5_ultra.strata`** | **`S4_K` (`4-bit`, code `4`)** | **`19.92 GB`** | **Best quality (`7.1689` PPL `q8_0` / `7.1656` `f16` vs FP8 `7.2061`; `3,140` MTP `pp512` / `186.1 t/s` `--spec 3` / `141.8` @ 16K)** |
 | `Qwen4-35B-A3B-MTP.strata` | Shared | `0.53 GB` | Native Qwen4 Multi-Token Prediction draft head |
 | `Qwen4-35B-A3B-PLE-Q4_0.gguf` | Shared | `11.52 GB` | `Q4_0` PLE / Engram lookup table (`mmap` in host RAM) |
+
+---
+
+## Published Model Card — `Muse-Glimmer-1.5-30B` OctaQuanta (`.strata v2`)
+
+**Hugging Face Repo:** [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) · **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache 2.0)
+
+Single-file Dense `.strata v2` (`schema_version=2`) models — **no `--ple-gguf` or `--mtp` sidecars needed** (companion `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `config.json`, and `generation_config.json` are included in the repo).
+
+| File | Codec | Size (GB / GiB) | Best For |
+| --- | --- | ---: | --- |
+| **`muse15_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `9.78 / 9.11` | Fastest & smallest (**`715.8 pp512` / `35.2 t/s`**, `8.0604` PPL `S8_K` ref) |
+| **`muse15_s4k.strata`** | **`S4_K` (`4-bit`, code `4`)** | `16.02 / 14.92` | **Best quality (`6.7648` PPL `S8_K` ref, beats Meta `INT4-Q4_K` `6.8444`)**, `682.4 / 30.2 t/s` |
+| `muse15_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `12.90 / 12.01` | Near-BF16 Dense (`6.9349` PPL, `638.5 / 20.8 t/s`) |
+| `muse15_qtip_mix.strata` | `QTIP-2.5/3.0 Mix` | `12.17 / 11.33` | Balanced Dense (`7.0264` PPL, `618.3 / 21.3 t/s`) |
+| `muse15_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `11.34 / 10.56` | Compact Dense (`7.2371` PPL, `580.5 / 22.0 t/s`) |
 
 ---
 
