@@ -13,10 +13,14 @@
 #include "q4_odce8_dense.hpp"
 #include "q4_odce8_v2.hpp"
 #include "strata/artifact/strata_reader.hpp"
+#if defined(STRATA_USE_SYCL)
+#include "v2_sy_kernels.hpp"
+#endif
 
 namespace strata::v2 {
 namespace {
 
+#if !defined(STRATA_USE_SYCL)
 // Converts d_y[r, row] (= W_kv_b[row, r]) into coalesced FP16 mla_w_kb[nh, R, nope] & mla_w_vb[nh, v_dim, R].
 __global__ void k_v2_mla_split_kv_b(
         const float* __restrict__ dy, int nh, int R, int nope, int v_dim,
@@ -34,6 +38,7 @@ __global__ void k_v2_mla_split_kv_b(
         w_vb[(static_cast<size_t>(h) * v_dim + v) * R + r] = __half_as_ushort(__float2half(src_r[nope + v]));
     }
 }
+#endif
 
 bool materialize_mla_kb_vb(
         const V2Matrix& kvb, int nh, int R, int nope, int v_dim,
@@ -77,8 +82,12 @@ bool materialize_mla_kb_vb(
     if (cudaMalloc(&out_kb, kb_bytes) != cudaSuccess) return bail("mla kb malloc failed");
     if (cudaMalloc(&out_vb, vb_bytes) != cudaSuccess) { cudaFree(out_kb); out_kb = nullptr; return bail("mla vb malloc failed"); }
 
+#if defined(STRATA_USE_SYCL)
+    syk::mla_split_kv_b(d_y, nh, R, nope, v_dim, out_kb, out_vb, nullptr);
+#else
     const dim3 grid(1u, static_cast<unsigned>(R), static_cast<unsigned>(nh));
     k_v2_mla_split_kv_b<<<grid, 128, 0, 0>>>(d_y, nh, R, nope, v_dim, out_kb, out_vb);
+#endif
     const cudaError_t se = cudaDeviceSynchronize();
     if (d_eye) cudaFree(d_eye);
     if (d_xrot) cudaFree(d_xrot);

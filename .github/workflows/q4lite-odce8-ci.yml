@@ -136,11 +136,13 @@ jobs:
           cp engine/metal/kernels/sk_codes.metal _msl_check/sk.metal
           cat engine/metal/kernels/sk_codes.metal engine/metal/kernels/q4m_moe.metal > _msl_check/q4m_moe.metal
           cat engine/metal/kernels/sk_codes.metal engine/metal/kernels/q4m_moe.metal engine/metal/kernels/q4m_mm.metal > _msl_check/q4m_mm.metal
+          cat engine/metal/kernels/sk_codes.metal engine/metal/kernels/v2_odce8.metal > _msl_check/v2_odce8.metal
           xcrun -sdk macosx metal -c _msl_check/sk.metal -o _msl_check/sk.air
           xcrun -sdk macosx metal -c _msl_check/q4m_moe.metal -o _msl_check/q4m_moe.air
           xcrun -sdk macosx metal -c _msl_check/q4m_mm.metal -o _msl_check/q4m_mm.air
+          xcrun -sdk macosx metal -c _msl_check/v2_odce8.metal -o _msl_check/v2_odce8.air
       - name: Configure & build Metal strata + sk_codes_parity
         run: |
           cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp"
-          cmake --build build-metal --target strata sk_codes_parity -j "$(sysctl -n hw.ncpu)"
+          cmake --build build-metal --target strata strata-v2-metal sk_codes_parity -j "$(sysctl -n hw.ncpu)"

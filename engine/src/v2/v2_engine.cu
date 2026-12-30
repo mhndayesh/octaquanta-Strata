@@ -41,6 +41,9 @@
 #include "q4_odce8_dense.hpp"
 #include "q4_odce8_v2.hpp"
 #include "strata/artifact/strata_reader.hpp"
+#if defined(STRATA_USE_SYCL)
+#include "v2_sy_kernels.hpp"
+#endif
 
 namespace strata::v2 {
 namespace {
@@ -59,6 +62,7 @@ struct V2RopeParams {
     float beta_slow = 1.0f;
 };
 
+#if !defined(STRATA_USE_SYCL)
 __device__ __forceinline__ double v2_rope_inv_freq(int j, int rope_dim, V2RopeParams rp) {
     const double inv_f = 1.0 / pow(rp.base, static_cast<double>(2 * j) / static_cast<double>(rope_dim));
     if (rp.scale_kind == 1 && rp.factor > 0.0f) {
@@ -896,6 +900,7 @@ __global__ void __launch_bounds__(128) k_v2_gqa_prefill(
         if (i < hd) op[i] = o[j] * inv_l;
     }
 }
+#endif
 
 void launch_v2_gqa_step(
         float* q, float* k, float* v,
@@ -906,6 +911,13 @@ void launch_v2_gqa_step(
         int nh, int nkv, int hd, int rope_dim, V2RopeParams rp, float rms_eps,
         float attn_scale, float softcap, int sw, int kv_fmt,
         bool do_qk_norm, bool do_rope, cudaStream_t s) {
+#if defined(STRATA_USE_SYCL)
+    syk::gqa_step(q, k, v, q_norm, k_norm, k_cache, v_cache, k_scale, v_scale, attn_out,
+                  d_pos, kv_cap, n, nh, nkv, hd, rope_dim,
+                  rp.base, rp.scale_kind, rp.factor, rp.orig_ctx,
+                  rp.low_f, rp.high_f, rp.beta_fast, rp.beta_slow,
+                  rms_eps, attn_scale, softcap, sw, kv_fmt, do_qk_norm, do_rope, s);
+#else
     const dim3 wgrid(static_cast<unsigned>(n), static_cast<unsigned>(nh + 2 * nkv), 1u);
     k_v2_qk_norm_rope_kv_write<<<wgrid, 32, 0, s>>>(
         q, k, v, q_norm, k_norm, k_cache, v_cache, k_scale, v_scale, d_pos,
@@ -940,6 +952,7 @@ void launch_v2_gqa_step(
             q, k_cache, v_cache, k_scale, v_scale, attn_out, d_pos,
             kv_cap, n, nh, nkv, hd, attn_scale, softcap, sw, kv_fmt);
     }
+#endif
 }
 
 }  // namespace
@@ -968,6 +981,7 @@ namespace {
 
 constexpr int kMaxMlaR = 1024;
 
+#if !defined(STRATA_USE_SYCL)
 __global__ void __launch_bounds__(256) k_v2_f32_linear(
         const float* __restrict__ W, int rows, int K,
         const float* __restrict__ x, int N, float* __restrict__ out) {
@@ -1258,6 +1272,7 @@ __global__ void __launch_bounds__(256) k_v2_mla_v_decompress(
     const float s = v2_warp_sum(acc);
     if (lane == 0) attn_out[static_cast<size_t>(th) * v_dim + v] = s;
 }
+#endif
 
 void launch_v2_mla_step(
         float* q, float* kv_a, const float* kv_a_norm,
@@ -1267,6 +1282,13 @@ void launch_v2_mla_step(
         const int* d_pos, int n,
         int nh, int R, int P, int nope, int v_dim,
         V2RopeParams rp, float rms_eps, float mla_scale, int kv_fmt, cudaStream_t s) {
+#if defined(STRATA_USE_SYCL)
+    syk::mla_step(q, kv_a, kv_a_norm, w_kb, w_vb, lat_cache, lat_scale, q_abs, o_lat, attn_out,
+                  d_pos, n, nh, R, P, nope, v_dim,
+                  rp.base, rp.scale_kind, rp.factor, rp.orig_ctx,
+                  rp.low_f, rp.high_f, rp.beta_fast, rp.beta_slow,
+                  rms_eps, mla_scale, kv_fmt, s);
+#else
     const dim3 pgrid(static_cast<unsigned>(n), static_cast<unsigned>(nh + 1), 1u);
     k_v2_mla_prep_write<<<pgrid, 256, 0, s>>>(
         q, kv_a, kv_a_norm, lat_cache, lat_scale, d_pos, nh, R, P, nope, rp, rms_eps, kv_fmt);
@@ -1276,6 +1298,7 @@ void launch_v2_mla_step(
         q_abs, q, lat_cache, lat_scale, o_lat, d_pos, nh, R, P, nope, mla_scale, kv_fmt);
     const dim3 vgrid(static_cast<unsigned>(n * nh), static_cast<unsigned>((v_dim + 7) / 8), 1u);
     k_v2_mla_v_decompress<<<vgrid, 256, 0, s>>>(o_lat, w_vb, attn_out, nh, R, v_dim);
+#endif
 }
 
 }  // namespace
@@ -1559,7 +1582,12 @@ void V2Engine::run_linear_(const V2Matrix& mat, const float* x_f32, const void* 
     }
     if (mat.bias != nullptr) {
         const int tot = n * mat.rows;
+#if defined(STRATA_USE_SYCL)
+        syk::add_bias_f32(out_f32, mat.bias, n, mat.rows, stream_);
+#else
         k_v2_add_bias_f32<<<(tot + 255) / 256, 256, 0, stream_>>>(out_f32, mat.bias, n, mat.rows);
+#endif
+        (void)tot;
     }
 }
 
@@ -1581,15 +1609,27 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
     if (model_->embed.code == 8) {
         strata::ling32::gpu::embed_s8k(static_cast<const uint8_t*>(emb_src), H, emb_idx, n, d_h_, stream_);
     } else {
+#if defined(STRATA_USE_SYCL)
+        syk::embed_f16(static_cast<const uint16_t*>(emb_src), H, emb_idx, n, d_h_, stream_);
+#else
         k_v2_embed_f16<<<static_cast<unsigned>(n), 256, 0, stream_>>>(
             static_cast<const uint16_t*>(emb_src), H, emb_idx, d_h_);
+#endif
     }
     if (a.embed_norm) {
+#if defined(STRATA_USE_SYCL)
+        syk::rmsnorm_noweight_f32(d_h_, eps, n, H, stream_);
+#else
         k_v2_rmsnorm_noweight_f32<<<static_cast<unsigned>(n), 256, 0, stream_>>>(d_h_, eps, H);
+#endif
     }
     if (a.embed_scale != 1.0f) {
         const int tot = n * H;
+#if defined(STRATA_USE_SYCL)
+        syk::scale_f32(d_h_, a.embed_scale, tot, stream_);
+#else
         k_v2_scale_f32<<<(tot + 255) / 256, 256, 0, stream_>>>(d_h_, a.embed_scale, tot);
+#endif
     }
 
     // 2. Transformer layers
@@ -1681,7 +1721,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 a.qk_norm, do_rope, stream_);
             if (a.attn_gate) {
                 const int tot = n * Q;
+#if defined(STRATA_USE_SYCL)
+                syk::sigmoid_mul_inplace(d_attn_, d_attn_gate_, tot, stream_);
+#else
                 k_v2_sigmoid_mul_inplace<<<(tot + 255) / 256, 256, 0, stream_>>>(d_attn_, d_attn_gate_, tot);
+#endif
             }
         }
 
@@ -1694,15 +1738,23 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         if (a.post_norm && lw.post_attn_norm != nullptr) {
             strata::ling32::gpu::rmsnorm(d_o_, lw.post_attn_norm, post_eps, d_o_, n, H, stream_);
         }
+#if defined(STRATA_USE_SYCL)
+        syk::add_f32(d_h_, d_o_, n * H, stream_);
+#else
         k_v2_add_f32<<<(n * H + 255) / 256, 256, 0, stream_>>>(d_h_, d_o_, n * H);
+#endif
 
         // Pre-FFN RMSNorm
         const float* ffn_norm = lw.pre_ffn_norm ? lw.pre_ffn_norm : lw.post_attn_norm;
         strata::ling32::gpu::rmsnorm(d_h_, ffn_norm, eps, d_x_, n, H, stream_);
 
         if (lw.is_moe) {
+#if defined(STRATA_USE_SYCL)
+            syk::f32_linear(lw.router_w, a.n_experts, H, d_x_, n, d_router_logits_, stream_);
+#else
             const dim3 rgrid(static_cast<unsigned>((a.n_experts + 7) / 8), static_cast<unsigned>(n), 1u);
             k_v2_f32_linear<<<rgrid, 256, 0, stream_>>>(lw.router_w, a.n_experts, H, d_x_, n, d_router_logits_);
+#endif
             strata::q4lite::gpu::odce8_v2_moe_router(
                 d_router_logits_, lw.exp_bias, n, a.n_experts, a.top_k,
                 router_kind, a.norm_topk_prob ? 1 : 0, a.routed_scaling_factor,
@@ -1728,15 +1780,23 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 if (sgu_f32) strata::q4lite::gpu::odce8_rht_b256(d_x_, s_h, d_rot_in_, n, H, 0, stream_);
                 run_linear_(lw.sh_gate_proj, d_x_, q8_buf, sgu_f32 ? d_rot_in_ : nullptr, n, d_sh_gate_);
                 run_linear_(lw.sh_up_proj, d_x_, q8_buf, sgu_f32 ? d_rot_in_ : nullptr, n, d_sh_up_);
+#if defined(STRATA_USE_SYCL)
+                syk::act_mul_f32(d_sh_gate_, d_sh_up_, d_sh_act_, n * a.shared_intermediate_size, act_type, stream_);
+#else
                 k_v2_act_mul_f32<<<(n * a.shared_intermediate_size + 255) / 256, 256, 0, stream_>>>(
                     d_sh_gate_, d_sh_up_, d_sh_act_, n * a.shared_intermediate_size, act_type);
+#endif
                 const bool sdn_f32 = (n > 8) && lw.sh_down_proj.use_rht && (lw.sh_down_proj.code == 4);
                 if (lw.sh_down_proj.use_rht) {
                     if (sdn_f32) strata::q4lite::gpu::odce8_rht_b256(d_sh_act_, s_si, d_rot_in_, n, a.shared_intermediate_size, 0, stream_);
                     strata::q4lite::gpu::odce8_rht_b256_q8(d_sh_act_, s_si, q8_buf, n, a.shared_intermediate_size, stream_);
                 }
                 run_linear_(lw.sh_down_proj, d_sh_act_, q8_buf, sdn_f32 ? d_rot_in_ : nullptr, n, d_o_);
+#if defined(STRATA_USE_SYCL)
+                syk::add_f32(d_ffn_, d_o_, n * H, stream_);
+#else
                 k_v2_add_f32<<<(n * H + 255) / 256, 256, 0, stream_>>>(d_ffn_, d_o_, n * H);
+#endif
             }
         } else {
             // Share forward RHT across gate & up
@@ -1765,7 +1825,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
             } else {
                 run_linear_(lw.gate_proj, d_x_, q8_buf, nullptr, n, d_gate_);
                 run_linear_(lw.up_proj, d_x_, q8_buf, nullptr, n, d_up_);
+#if defined(STRATA_USE_SYCL)
+                syk::act_mul_f32(d_gate_, d_up_, d_act_, n * I, act_type, stream_);
+#else
                 k_v2_act_mul_f32<<<(n * I + 255) / 256, 256, 0, stream_>>>(d_gate_, d_up_, d_act_, n * I, act_type);
+#endif
                 if (lw.down_proj.use_rht) {
                     strata::q4lite::gpu::odce8_rht_b256_q8(d_act_, s_i, q8_buf, n, I, stream_);
                 }
@@ -1776,7 +1840,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         if (a.post_norm && lw.post_ffn_norm != nullptr) {
             strata::ling32::gpu::rmsnorm(d_ffn_, lw.post_ffn_norm, post_eps, d_ffn_, n, H, stream_);
         }
+#if defined(STRATA_USE_SYCL)
+        syk::add_f32(d_h_, d_ffn_, n * H, stream_);
+#else
         k_v2_add_f32<<<(n * H + 255) / 256, 256, 0, stream_>>>(d_h_, d_ffn_, n * H);
+#endif
     }
 
     // 3. Final norm + lm_head on LAST token only (when requested)
@@ -1785,16 +1853,28 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
         run_linear_(model_->lm_head, d_x_, nullptr, nullptr, 1, d_logits_);
         if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
+#if defined(STRATA_USE_SYCL)
+            syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, vocab_, stream_);
+#else
             k_v2_scale_softcap_f32<<<(vocab_ + 255) / 256, 256, 0, stream_>>>(
                 d_logits_, a.logit_scale, a.final_logit_softcap, vocab_);
+#endif
         }
         if (want_argmax) {
+#if defined(STRATA_USE_SYCL)
+            syk::argmax_f32(d_logits_, vocab_, d_argmax_, stream_);
+#else
             k_v2_argmax_f32<<<1, 256, 0, stream_>>>(d_logits_, vocab_, d_argmax_);
+#endif
         }
     }
 
     // Advance device position counter
+#if defined(STRATA_USE_SYCL)
+    syk::inc_pos(d_pos_, n, stream_);
+#else
     k_v2_inc_pos<<<1, 1, 0, stream_>>>(d_pos_, n);
+#endif
     return true;
 }
 

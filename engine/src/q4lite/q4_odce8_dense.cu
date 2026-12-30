@@ -68,6 +68,37 @@ bool dense_wmma_enabled(int dev) {
     return env_on != 0;
 }
 
+int dense_cuda_imma_arch(int dev) {
+#if !defined(STRATA_USE_HIP)
+    static int cache[64] = {};
+    if (dev < 0 || dev >= 64) return 0;
+    if (cache[dev] != 0) return cache[dev];
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return 0;
+    const int arch = p.major * 10 + p.minor;
+    cache[dev] = (arch > 0) ? arch : -1;
+    return cache[dev];
+#else
+    (void)dev;
+    return 0;
+#endif
+}
+
+bool dense_cuda_imma_enabled(int dev) {
+    const int ov = g_dense_wmma_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (dense_cuda_imma_arch(dev) < 75) return false;
+    if (ov == 1) return true;
+    static const int env_on = [] {
+        const char* e = std::getenv("STRATA_V2_DENSE_WMMA");
+        const char* c = std::getenv("STRATA_V2_CUDA_IMMA");
+        if (e && e[0] == '0') return 0;
+        if (c && c[0] == '0') return 0;
+        return 1;
+    }();
+    return env_on != 0;
+}
+
 #if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
 #define STRATA_DENSE_WMMA_GFX12 1
 #define STRATA_DENSE_WMMA_AVAIL 1
@@ -690,6 +721,223 @@ __global__ void __launch_bounds__((BM / (16 * WM_TILES)) * (BN / (16 * WN_TILES)
 #endif
 }
 
+// =========================================================================
+// NVIDIA Tensor Core INT8 IMMA (mma.sync.aligned.m16n8k32 / sm_75 4x m8n8k16)
+// =========================================================================
+__device__ __forceinline__ void d_cuda_mma16832_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[2]), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[3]), "r"(b1));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+template <int C, int BM, int BN, int WM_TILES, int WN_TILES, bool UseLdsPairLut>
+__global__ void __launch_bounds__((BM / (16 * WM_TILES)) * (BN / (8 * WN_TILES)) * 32) k_odce8_dense_imma_tiled(
+        const uint8_t* __restrict__ W, int rows, int K,
+        const strata::ling32::gpu::Q8Blk* __restrict__ x_q8, int N,
+        float* __restrict__ out, int out_stride, int accumulate) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int kWarpsM = BM / (16 * WM_TILES);
+    constexpr int kWarpsN = BN / (8 * WN_TILES);
+    constexpr int kWarps  = kWarpsM * kWarpsN;
+    constexpr int kBS     = kWarps * 32;
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    int8_t* s_w   = reinterpret_cast<int8_t*>(smem_raw);
+    int8_t* s_xq  = s_w + (4 * BM * 72);
+    float*  s_eff = reinterpret_cast<float*>(s_xq + (BN * 72));
+    float*  s_xs  = s_eff + (4 * BM);
+    void*   s_lut = reinterpret_cast<void*>(s_xs + BN);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_l  = lane >> 3;
+    const int in_g = (lane & 7) * 8;
+    d_fill_codec_lut<C, UseLdsPairLut>(s_lut, tid, kBS);
+
+    const int wm = warp / kWarpsN;
+    const int wn = warp % kWarpsN;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int row_base = static_cast<int>(blockIdx.x) * BM;
+    const int t_base   = static_cast<int>(blockIdx.y) * BN;
+
+    const int nsb = K >> 8;
+    const int k_q8 = K >> 6;
+    constexpr size_t kSbB = static_cast<size_t>(sb_bytes(C));
+    const size_t row_bytes = static_cast<size_t>(nsb) * kSbB;
+
+    float c[WM_TILES][WN_TILES][4];
+#pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            c[mi][ni][0] = 0.0f; c[mi][ni][1] = 0.0f;
+            c[mi][ni][2] = 0.0f; c[mi][ni][3] = 0.0f;
+        }
+    }
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        for (int r = warp; r < BM; r += kWarps) {
+            const int gr = row_base + r;
+            if (gr < rows) {
+                const uint8_t* blk = W + static_cast<size_t>(gr) * row_bytes + static_cast<size_t>(sb) * kSbB;
+                float eff;
+                uint32_t w0, w1;
+                d_load_sb_and_unpack8<C, UseLdsPairLut>(blk, lane, s_lut, eff, w0, w1);
+                *reinterpret_cast<uint2*>(s_w + ((g_l * BM + r) * 72) + in_g) = make_uint2(w0, w1);
+                if ((lane & 7) == 0) s_eff[g_l * BM + r] = eff;
+            } else {
+                *reinterpret_cast<uint2*>(s_w + ((g_l * BM + r) * 72) + in_g) = make_uint2(0u, 0u);
+                if ((lane & 7) == 0) s_eff[g_l * BM + r] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int q8_off = sb * 4 + g;
+            for (int idx = tid; idx < BN * 8; idx += kBS) {
+                const int tok_l = idx >> 3;
+                const int u2_l  = idx & 7;
+                const int gt = t_base + tok_l;
+                uint2 val = make_uint2(0u, 0u);
+                if (gt < N) {
+                    const auto& xb = x_q8[static_cast<size_t>(gt) * k_q8 + q8_off];
+                    val = *reinterpret_cast<const uint2*>(xb.qs + u2_l * 8);
+                }
+                *reinterpret_cast<uint2*>(s_xq + tok_l * 72 + u2_l * 8) = val;
+            }
+            if (tid < BN) {
+                const int gt = t_base + tid;
+                s_xs[tid] = (gt < N) ? x_q8[static_cast<size_t>(gt) * k_q8 + q8_off].d : 0.0f;
+            }
+            __syncthreads();
+
+            const int w_r_base = wm * (16 * WM_TILES);
+            const int w_t_base = wn * (8 * WN_TILES);
+            const int k_col0 = tid_in_grp * 4;
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int c0 = w_t_base + ni * 8;
+                const int tn = c0 + group_id;
+                const float xs0 = s_xs[c0 + tid_in_grp * 2 + 0];
+                const float xs1 = s_xs[c0 + tid_in_grp * 2 + 1];
+                int acc[WM_TILES][4];
+#pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    acc[mi][0] = 0; acc[mi][1] = 0; acc[mi][2] = 0; acc[mi][3] = 0;
+                }
+#pragma unroll
+                for (int k_off = 0; k_off < 64; k_off += 32) {
+                    const int8_t* bp = s_xq + tn * 72 + k_off + k_col0;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(bp);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(bp + 16);
+#pragma unroll
+                    for (int mi = 0; mi < WM_TILES; ++mi) {
+                        const int r_a0 = g * BM + w_r_base + mi * 16 + group_id;
+                        const int8_t* ap0 = s_w + r_a0 * 72 + k_off + k_col0;
+                        const int8_t* ap1 = s_w + (r_a0 + 8) * 72 + k_off + k_col0;
+                        uint32_t a[4];
+                        a[0] = *reinterpret_cast<const uint32_t*>(ap0);
+                        a[1] = *reinterpret_cast<const uint32_t*>(ap1);
+                        a[2] = *reinterpret_cast<const uint32_t*>(ap0 + 16);
+                        a[3] = *reinterpret_cast<const uint32_t*>(ap1 + 16);
+                        d_cuda_mma16832_s8(acc[mi], a, b0, b1);
+                    }
+                }
+#pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    const int er_base = g * BM + w_r_base + mi * 16 + group_id;
+                    const float er0 = s_eff[er_base];
+                    const float er1 = s_eff[er_base + 8];
+                    c[mi][ni][0] = fmaf(static_cast<float>(acc[mi][0]), er0 * xs0, c[mi][ni][0]);
+                    c[mi][ni][1] = fmaf(static_cast<float>(acc[mi][1]), er0 * xs1, c[mi][ni][1]);
+                    c[mi][ni][2] = fmaf(static_cast<float>(acc[mi][2]), er1 * xs0, c[mi][ni][2]);
+                    c[mi][ni][3] = fmaf(static_cast<float>(acc[mi][3]), er1 * xs1, c[mi][ni][3]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int w_r_base = row_base + wm * (16 * WM_TILES);
+    const int w_t_base = t_base + wn * (8 * WN_TILES);
+#pragma unroll
+    for (int ni = 0; ni < WN_TILES; ++ni) {
+        const int t0 = w_t_base + ni * 8 + tid_in_grp * 2;
+        const int t1 = t0 + 1;
+#pragma unroll
+        for (int mi = 0; mi < WM_TILES; ++mi) {
+            const int r0 = w_r_base + mi * 16 + group_id;
+            const int r1 = r0 + 8;
+            if (t0 < N) {
+                if (r0 < rows) { float& d = out[static_cast<size_t>(t0) * out_stride + r0]; d = accumulate ? (d + c[mi][ni][0]) : c[mi][ni][0]; }
+                if (r1 < rows) { float& d = out[static_cast<size_t>(t0) * out_stride + r1]; d = accumulate ? (d + c[mi][ni][2]) : c[mi][ni][2]; }
+            }
+            if (t1 < N) {
+                if (r0 < rows) { float& d = out[static_cast<size_t>(t1) * out_stride + r0]; d = accumulate ? (d + c[mi][ni][1]) : c[mi][ni][1]; }
+                if (r1 < rows) { float& d = out[static_cast<size_t>(t1) * out_stride + r1]; d = accumulate ? (d + c[mi][ni][3]) : c[mi][ni][3]; }
+            }
+        }
+    }
+#else
+    (void)W; (void)rows; (void)K; (void)x_q8; (void)N; (void)out; (void)out_stride; (void)accumulate;
+#endif
+}
+
+template <int C, int BM, int BN, int WM_TILES, int WN_TILES, bool UseLdsPairLut>
+void launch_dense_imma_cfg(const uint8_t* W, int rows, int K,
+                           const strata::ling32::gpu::Q8Blk* x_q8, int N,
+                           float* out, int out_stride, int accumulate, cudaStream_t s) {
+    constexpr int kThr = (BM / (16 * WM_TILES)) * (BN / (8 * WN_TILES)) * 32;
+    constexpr size_t kLut = d_lut_bytes<C, UseLdsPairLut>();
+    constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
+    static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
+    static std::atomic<bool> attr_set{false};
+    if constexpr (kSmem > 48 * 1024) {
+        if (!attr_set.load(std::memory_order_relaxed)) {
+            (void)cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(k_odce8_dense_imma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+            attr_set.store(true, std::memory_order_relaxed);
+        }
+    }
+    const dim3 grid(static_cast<unsigned>((rows + BM - 1) / BM), static_cast<unsigned>((N + BN - 1) / BN), 1u);
+    k_odce8_dense_imma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut><<<grid, kThr, kSmem, s>>>(
+        W, rows, K, x_q8, N, out, out_stride, accumulate);
+}
+
+template <int C, bool UseLdsPairLut>
+void launch_dense_imma_tiled(const uint8_t* W, int rows, int K,
+                             const strata::ling32::gpu::Q8Blk* x_q8, int N,
+                             float* out, int out_stride, int accumulate, int tile_mode, cudaStream_t s) {
+    if (N >= 96) {
+        if (tile_mode == 2 && rows >= 128) {
+            launch_dense_imma_cfg<C, 128, 128, 2, 8, false>(W, rows, K, x_q8, N, out, out_stride, accumulate, s);
+        } else if (tile_mode >= 1 && rows >= 64) {
+            launch_dense_imma_cfg<C, 64, 128, 1, 8, UseLdsPairLut>(W, rows, K, x_q8, N, out, out_stride, accumulate, s);
+        } else {
+            launch_dense_imma_cfg<C, 32, 128, 1, 4, UseLdsPairLut>(W, rows, K, x_q8, N, out, out_stride, accumulate, s);
+        }
+    } else {
+        launch_dense_imma_cfg<C, 32, 64, 1, 4, UseLdsPairLut>(W, rows, K, x_q8, N, out, out_stride, accumulate, s);
+    }
+}
+
 template <int C, int BM, int BN, int WM_TILES, int WN_TILES, bool UseLdsPairLut>
 void launch_dense_wmma_cfg(const uint8_t* W, int rows, int K,
                            const strata::ling32::gpu::Q8Blk* x_q8, int N,
@@ -1288,6 +1536,29 @@ void launch_q8_code(const uint8_t* W, int rows, int K,
     const DenseCodecTune eff_tc = tc.loaded ? tc : default_dense_tune(C, 64);
 
     if (N >= 16) {
+        if (dense_cuda_imma_enabled(dev)) {
+#if !defined(STRATA_USE_HIP)
+            static const int tile_env = [] {
+                const char* e = std::getenv("STRATA_V2_WMMA_TILE");
+                return e ? std::atoi(e) : -1;
+            }();
+            if (C == 4 || C == 11 || C == 12 || C == 13) {
+                const int tm = (tile_env >= 0) ? tile_env : eff_tc.prefill_tile;
+                if constexpr (C == 12) {
+                    const int use_p = (qtip25_pair_env >= 0) ? qtip25_pair_env : eff_tc.prefill_pairlut;
+                    if (use_p && tm != 2) launch_dense_imma_tiled<C, true>(W, rows, K, x_q8, N, out, out_stride, accumulate, tm, s);
+                    else                  launch_dense_imma_tiled<C, false>(W, rows, K, x_q8, N, out, out_stride, accumulate, tm, s);
+                } else if constexpr (C == 13) {
+                    const int use_p = (qtip30_pair_env >= 0) ? qtip30_pair_env : eff_tc.prefill_pairlut;
+                    if (use_p && tm != 2) launch_dense_imma_tiled<C, true>(W, rows, K, x_q8, N, out, out_stride, accumulate, tm, s);
+                    else                  launch_dense_imma_tiled<C, false>(W, rows, K, x_q8, N, out, out_stride, accumulate, tm, s);
+                } else {
+                    launch_dense_imma_tiled<C, false>(W, rows, K, x_q8, N, out, out_stride, accumulate, tm, s);
+                }
+                return;
+            }
+#endif
+        }
         if (dense_wmma_enabled(dev)) {
 #if defined(STRATA_USE_HIP)
             static const int tile_env = [] {
@@ -1462,13 +1733,22 @@ float bench_one_dense_decode(const uint8_t* W, int rows, int K, const strata::li
 
 template <int C>
 float bench_one_dense_prefill(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq,
-                              int N, float* out, int pairlut, int tile_mode, cudaStream_t s) {
+                              int N, float* out, int pairlut, int tile_mode, bool use_cuda_imma, cudaStream_t s) {
     auto launch = [&]() {
-        if constexpr (C == 12 || C == 13) {
-            if (pairlut && tile_mode != 2) launch_dense_wmma_tiled<C, true>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
-            else                           launch_dense_wmma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+        if (use_cuda_imma) {
+            if constexpr (C == 12 || C == 13) {
+                if (pairlut && tile_mode != 2) launch_dense_imma_tiled<C, true>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+                else                           launch_dense_imma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+            } else {
+                launch_dense_imma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+            }
         } else {
-            launch_dense_wmma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+            if constexpr (C == 12 || C == 13) {
+                if (pairlut && tile_mode != 2) launch_dense_wmma_tiled<C, true>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+                else                           launch_dense_wmma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+            } else {
+                launch_dense_wmma_tiled<C, false>(W, rows, K, xq, N, out, rows, 0, tile_mode, s);
+            }
         }
     };
     launch();
@@ -1488,7 +1768,7 @@ float bench_one_dense_prefill(const uint8_t* W, int rows, int K, const strata::l
 
 template <int C>
 DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq,
-                                  float* out, int cu_count, bool tune_wmma, cudaStream_t s) {
+                                  float* out, int cu_count, bool tune_tc, bool use_cuda_imma, cudaStream_t s) {
     DenseCodecTune best = default_dense_tune(C, cu_count);
     const int b4 = std::max(64, cu_count * 4);
     const int b8 = std::max(128, cu_count * 8);
@@ -1512,10 +1792,10 @@ DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strat
     }
 
     best.wmma_mode = 0;
-    if (tune_wmma) {
+    if (tune_tc) {
         float best_pf = 1e9f;
         auto try_pf = [&](int tile, int pl) {
-            const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, 256, out, pl, tile, s);
+            const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, 256, out, pl, tile, use_cuda_imma, s);
             if (ms < best_pf) {
                 best_pf = ms;
                 best.prefill_tile = tile;
@@ -1610,7 +1890,7 @@ void odce8_dense_set_wmma_override(int mode) {
 }
 
 bool odce8_dense_wmma_available(int device) {
-    return dense_wmma_arch(device) >= 11;
+    return dense_wmma_arch(device) >= 11 || dense_cuda_imma_arch(device) >= 75;
 }
 
 void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, cudaStream_t s) {
@@ -1722,13 +2002,15 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         }
         cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
 
-    const bool tune_wmma = dense_wmma_enabled(device);
+    const bool use_amd_wmma = dense_wmma_enabled(device);
+    const bool use_cuda_imma = dense_cuda_imma_enabled(device);
+    const bool tune_tc = use_amd_wmma || use_cuda_imma;
     for (int c : {4, 11, 12, 13}) {
         if (!(code_mask & (1u << c))) continue;
-        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
-        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
-        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
-        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
+        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
     }
 
     cudaEventRecord(t1, s);

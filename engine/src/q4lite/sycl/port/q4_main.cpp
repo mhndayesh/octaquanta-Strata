@@ -2,7 +2,9 @@
 // (Gates G1, G2, G4, G5, G7, G8 + 4K..128K bench + full Control --serve + Tier A/B 8GB..32GB + MTP + Qwen4-DFlash2).
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/ling32/ling32_sk.hpp"
+#include "strata/artifact/strata_reader.hpp"
 #include "strata/q4lite/q4_file.hpp"
+#include "v2_engine.hpp"
 
 #include "q4_dflash2_sy.hpp"
 #include "q4_engine.hpp"
@@ -485,6 +487,33 @@ int main(int argc, char** argv) {
     }
 
     std::string err;
+    if (!o.model.empty()) {
+        strata::artifact::StrataFileReader v2_probe;
+        std::string probe_err;
+        if (v2_probe.open(o.model, probe_err)) {
+            uint64_t sv = 0;
+            if (v2_probe.manifest_top_uint("schema_version", sv) && sv == 2) {
+                v2_probe.close();
+                strata::v2::V2CliOpts v2o;
+                v2o.model = o.model;
+                v2o.ids_csv = o.ids_csv;
+                v2o.prompts = o.jobs;
+                v2o.eos_csv = o.eos_csv;
+                v2o.gen = o.gen;
+                v2o.max_tokens = o.max_tokens;
+                v2o.max_ctx = o.max_ctx;
+                v2o.kv_format = 0;
+                v2o.device = o.device;
+                v2o.info = o.info;
+                v2o.serve = o.serve;
+                v2o.version = o.version;
+                v2o.embed_host = o.embed_host;
+                v2o.proto_out = serve_detail::g_out;
+                return strata::v2::v2_run_cli(v2o);
+            }
+            v2_probe.close();
+        }
+    }
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();

@@ -77,7 +77,10 @@ endif()
 if(Q4LITE_SYCL)
   set(_sy_root ${engine_root}/sycl)
   set(_sy_kc ${_sy_root}/src/kernels/cuda)
-  set(_q4_host_srcs q4_model.cu q4_engine.cu q4_mixers_fn.cu q4_loop.cu q4_mtp.cu q4_vision.cu q4_dflash2_sy.cu ${engine_root}/src/kernels/cuda/qsa_pattn.cu)
+  set(_q4_host_srcs q4_model.cu q4_engine.cu q4_mixers_fn.cu q4_loop.cu q4_mtp.cu q4_vision.cu q4_dflash2_sy.cu
+    ${engine_root}/src/kernels/cuda/qsa_pattn.cu
+    ${engine_root}/src/v2/v2_model.cu
+    ${engine_root}/src/v2/v2_engine.cu)
   set_source_files_properties(${_q4_host_srcs} PROPERTIES LANGUAGE CXX)
 
   set(_q4_sy_srcs
@@ -93,6 +96,7 @@ if(Q4LITE_SYCL)
     sycl/q4_sy_moe.cpp
     sycl/q4_sy_gdn.cpp
     sycl/q4_sy_attn.cpp
+    sycl/q4_sy_v2.cpp
     ${_sy_kc}/dflash2.dp.cpp
     ${_sy_kc}/rope.dp.cpp
     ${_sy_kc}/native_rope.dp.cpp
@@ -116,6 +120,8 @@ if(Q4LITE_SYCL)
     "${_sy_root}/include")
   target_include_directories(q4lite_gpu PUBLIC
     ${engine_root}/include
+    ${engine_root}/src/v2
+    ${engine_root}/src/q4lite
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${_ling})
   target_compile_definitions(q4lite_gpu PUBLIC

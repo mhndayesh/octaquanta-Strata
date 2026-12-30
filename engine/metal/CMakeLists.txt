@@ -154,6 +154,37 @@ target_compile_definitions(hy4_quant_gpu_test PRIVATE
 target_link_libraries(hy4_quant_gpu_test PRIVATE mtl_rt_core)
 endif()
 
+# Standalone `.strata v2` Metal engine (Muse-Glimmer-1.5-30B / Llama / Qwen / Gemma / MoE / MLA).
+# Uses mtl_rt_core directly so it builds on macOS without requiring metal-cpp or touching Qwen4 v1.1.
+find_library(V2_ZSTD_LIB NAMES zstd libzstd zstd_static)
+find_path(V2_ZSTD_INC zstd.h)
+if(V2_ZSTD_LIB AND V2_ZSTD_INC)
+  set(_v2_zstd_link "${V2_ZSTD_LIB}")
+  set(_v2_zstd_inc "${V2_ZSTD_INC}")
+else()
+  set(_v2_zd "${STRATA_ROOT}/third_party/zstd-dec")
+  add_library(strata_v2_zstd_dec STATIC
+    ${_v2_zd}/common/debug.c ${_v2_zd}/common/entropy_common.c ${_v2_zd}/common/error_private.c ${_v2_zd}/common/fse_decompress.c
+    ${_v2_zd}/common/xxhash.c ${_v2_zd}/common/zstd_common.c ${_v2_zd}/decompress/huf_decompress.c ${_v2_zd}/decompress/zstd_ddict.c
+    ${_v2_zd}/decompress/zstd_decompress.c ${_v2_zd}/decompress/zstd_decompress_block.c)
+  target_include_directories(strata_v2_zstd_dec PUBLIC ${_v2_zd} ${_v2_zd}/common ${_v2_zd}/decompress)
+  target_compile_definitions(strata_v2_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  set(_v2_zstd_link strata_v2_zstd_dec)
+  set(_v2_zstd_inc "")
+endif()
+add_library(strata_v2_metal_lib STATIC
+  src/v2/v2_metal_engine.cpp
+  ${STRATA_ROOT}/src/artifact/strata_reader.cpp
+  ${STRATA_ROOT}/src/platform/direct_file.cpp
+  ${STRATA_ROOT}/src/platform/memory.cpp)
+target_include_directories(strata_v2_metal_lib PUBLIC src/v2 src ${STRATA_ROOT}/include ${_v2_zstd_inc})
+target_compile_definitions(strata_v2_metal_lib PRIVATE
+  STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+target_compile_options(strata_v2_metal_lib PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
+target_link_libraries(strata_v2_metal_lib PUBLIC mtl_rt_core ${_v2_zstd_link})
+add_executable(strata-v2-metal src/v2/v2_metal_main.cpp)
+target_link_libraries(strata-v2-metal PRIVATE strata_v2_metal_lib)
+
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
 set(METAL_CPP_DIR "" CACHE PATH "metal-cpp headers (https://developer.apple.com/metal/cpp/), e.g. metal-cpp_26")
 if(NOT EXISTS "${METAL_CPP_DIR}/Metal/Metal.hpp")
