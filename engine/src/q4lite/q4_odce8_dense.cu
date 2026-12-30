@@ -1488,7 +1488,7 @@ float bench_one_dense_prefill(const uint8_t* W, int rows, int K, const strata::l
 
 template <int C>
 DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq,
-                                  float* out, int cu_count, cudaStream_t s) {
+                                  float* out, int cu_count, bool tune_wmma, cudaStream_t s) {
     DenseCodecTune best = default_dense_tune(C, cu_count);
     const int b4 = std::max(64, cu_count * 4);
     const int b8 = std::max(128, cu_count * 8);
@@ -1512,23 +1512,25 @@ DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strat
     }
 
     best.wmma_mode = 0;
-    float best_pf = 1e9f;
-    auto try_pf = [&](int tile, int pl) {
-        const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, 256, out, pl, tile, s);
-        if (ms < best_pf) {
-            best_pf = ms;
-            best.prefill_tile = tile;
-            best.prefill_pairlut = pl;
+    if (tune_wmma) {
+        float best_pf = 1e9f;
+        auto try_pf = [&](int tile, int pl) {
+            const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, 256, out, pl, tile, s);
+            if (ms < best_pf) {
+                best_pf = ms;
+                best.prefill_tile = tile;
+                best.prefill_pairlut = pl;
+            }
+        };
+        if constexpr (C == 12 || C == 13) {
+            try_pf(0, 0);
+            try_pf(0, 1);
+            try_pf(1, 0);
+            try_pf(1, 1);
+        } else {
+            try_pf(0, 0);
+            try_pf(1, 0);
         }
-    };
-    if constexpr (C == 12 || C == 13) {
-        try_pf(0, 0);
-        try_pf(0, 1);
-        try_pf(1, 0);
-        try_pf(1, 1);
-    } else {
-        try_pf(0, 0);
-        try_pf(1, 0);
     }
     best.loaded = true;
     return best;
@@ -1720,12 +1722,13 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         }
         cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
 
+    const bool tune_wmma = dense_wmma_enabled(device);
     for (int c : {4, 11, 12, 13}) {
         if (!(code_mask & (1u << c))) continue;
-        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, d_out, cu_count, s);
-        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, d_out, cu_count, s);
-        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, d_out, cu_count, s);
-        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, d_out, cu_count, s);
+        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
+        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
+        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
+        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, d_out, cu_count, tune_wmma, s);
     }
 
     cudaEventRecord(t1, s);
