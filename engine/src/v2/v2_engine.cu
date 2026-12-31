@@ -2250,6 +2250,12 @@ int v2_run_cli(const V2CliOpts& o) {
         strata::artifact::StrataFileReader r;
         std::string err;
         if (!r.open(o.model, err)) { std::fprintf(stderr, "v2 open: %s\n", err.c_str()); return 1; }
+        if (o.verify) {
+            if (!r.verify_all_sections(err)) {
+                std::fprintf(stderr, "v2 sha256 verify FAILED: %s\n", err.c_str());
+                return 1;
+            }
+        }
         V2Manifest man;
         if (!parse_v2_manifest(r.manifest_json(), man, err)) { std::fprintf(stderr, "v2 manifest: %s\n", err.c_str()); return 1; }
         const V2ArchSpec& a = man.arch;
@@ -2282,10 +2288,19 @@ int v2_run_cli(const V2CliOpts& o) {
             std::printf("%s:%d", kv.first.c_str(), kv.second);
         }
         std::printf(")\n");
+        if (o.verify) std::printf("  sha256: all sections verified OK\n");
         return 0;
     }
 
     std::string err;
+    if (o.verify) {
+        strata::artifact::StrataFileReader vr;
+        if (!vr.open(o.model, err) || !vr.verify_all_sections(err)) {
+            std::fprintf(stderr, "v2 sha256 verify FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata-v2: sha256: all sections verified OK\n");
+    }
     V2Model model;
     if (!model.load(o.model, o.device, err, o.embed_host)) {
         std::fprintf(stderr, "v2 load: %s\n", err.c_str());
@@ -2297,6 +2312,25 @@ int v2_run_cli(const V2CliOpts& o) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.use_graphs = true;
+#ifdef _WIN32
+    {
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0 &&
+            tot <= (18ull << 30) && model.file_bytes >= (12ull << 30)) {
+            bool clamped = false;
+            if (!o.chunk_set && eo.max_tokens > 512) { eo.max_tokens = 512; clamped = true; }
+            if (!o.ctx_set && model.file_bytes >= (13500ull << 20) && eo.max_ctx > 4096) { eo.max_ctx = 4096; clamped = true; }
+            if (clamped) {
+                std::fprintf(stderr,
+                    "strata-v2: note: Windows WDDM <=16 GB card with large model: clamping chunk=%d, max_ctx=%d (override with --max-tokens / --max-ctx)\n",
+                    eo.max_tokens, eo.max_ctx);
+            }
+        }
+    }
+#endif
+    V2CliOpts eff_o = o;
+    eff_o.max_tokens = eo.max_tokens;
+    eff_o.max_ctx = eo.max_ctx;
     V2Engine eng;
     if (!eng.init(model, eo, err)) {
         std::fprintf(stderr, "v2 engine init: %s\n", err.c_str());
@@ -2308,7 +2342,7 @@ int v2_run_cli(const V2CliOpts& o) {
                  o.kv_format);
 
     if (o.serve) {
-        return v2_serve_loop(eng, model, o);
+        return v2_serve_loop(eng, model, eff_o);
     }
 
     std::vector<std::vector<int>> plist;
@@ -2338,7 +2372,7 @@ int v2_run_cli(const V2CliOpts& o) {
         int cur = 0;
         size_t done = 0;
         while (done < ids.size()) {
-            const int chunk = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+            const int chunk = static_cast<int>(std::min<size_t>(eff_o.max_tokens, ids.size() - done));
             const bool last = (done + chunk == ids.size());
             if (last && o.temp > 0.0f) {
                 if (!eng.forward(ids.data() + done, chunk, logits.data(), err, nullptr)) {

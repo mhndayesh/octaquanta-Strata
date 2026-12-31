@@ -104,8 +104,24 @@ bool materialize_mla_kb_vb(
     return true;
 }
 
+bool expected_v2_matrix_bytes(int code, int rows, int cols, uint64_t& out_bytes) {
+    if (rows <= 0 || cols <= 0) return false;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t c = static_cast<uint64_t>(cols);
+    switch (code) {
+    case 0:  out_bytes = r * c * 2ull; return true;
+    case 4:  if (cols % 256) return false; out_bytes = r * (c / 256ull) * 134ull; return true;
+    case 8:  if (cols % 256) return false; out_bytes = r * (c / 256ull) * 262ull; return true;
+    case 11: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 70ull;  return true;
+    case 12: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 86ull;  return true;
+    case 13: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 102ull; return true;
+    default: return false;
+    }
+}
+
 bool alloc_and_upload(const strata::artifact::StrataFileReader& reader,
                       uint64_t sec1_off,
+                      uint64_t sec1_len,
                       const V2TensorInfo& ti,
                       bool add_plus1_f32,
                       std::vector<uint8_t>& stage,
@@ -116,6 +132,10 @@ bool alloc_and_upload(const strata::artifact::StrataFileReader& reader,
     if (ti.bytes == 0) {
         out_ptr = nullptr;
         return true;
+    }
+    if (ti.offset > sec1_len || ti.bytes > sec1_len - ti.offset) {
+        err = "v2 tensor " + ti.name + " exceeds Section 1 bounds";
+        return false;
     }
     stage.resize(static_cast<size_t>(ti.bytes));
     if (!reader.read_at(sec1_off + ti.offset, stage.data(), static_cast<size_t>(ti.bytes), err)) {
@@ -147,6 +167,7 @@ bool alloc_and_upload(const strata::artifact::StrataFileReader& reader,
 
 bool alloc_and_upload_f32(const strata::artifact::StrataFileReader& reader,
                           uint64_t sec1_off,
+                          uint64_t sec1_len,
                           const V2TensorInfo& ti,
                           std::vector<uint8_t>& stage,
                           std::vector<void*>& owned,
@@ -158,13 +179,14 @@ bool alloc_and_upload_f32(const strata::artifact::StrataFileReader& reader,
         return false;
     }
     void* dp = nullptr;
-    if (!alloc_and_upload(reader, sec1_off, ti, false, stage, owned, vram_bytes, dp, err)) return false;
+    if (!alloc_and_upload(reader, sec1_off, sec1_len, ti, false, stage, owned, vram_bytes, dp, err)) return false;
     out_ptr = static_cast<float*>(dp);
     return true;
 }
 
 bool load_matrix(const strata::artifact::StrataFileReader& reader,
                  uint64_t sec1_off,
+                 uint64_t sec1_len,
                  const V2Manifest& man,
                  const std::string& w_name,
                  const std::string& b_name,
@@ -180,8 +202,8 @@ bool load_matrix(const strata::artifact::StrataFileReader& reader,
         err = "v2 model missing tensor: " + w_name;
         return false;
     }
-    if (ti->shape.size() != 2) {
-        err = "v2 matrix " + w_name + " expected rank 2";
+    if (ti->shape.size() != 2 || ti->shape[0] <= 0 || ti->shape[1] <= 0) {
+        err = "v2 matrix " + w_name + " expected valid positive rank-2 shape";
         return false;
     }
     if (ti->code != 0 && ti->code != 4 && ti->code != 8 &&
@@ -194,6 +216,12 @@ bool load_matrix(const strata::artifact::StrataFileReader& reader,
     out.rows = static_cast<int>(ti->shape[0]);
     out.cols = static_cast<int>(ti->shape[1]);
     out.bytes = ti->bytes;
+    uint64_t exp_bytes = 0;
+    if (!expected_v2_matrix_bytes(out.code, out.rows, out.cols, exp_bytes) || ti->bytes != exp_bytes) {
+        err = "v2 matrix " + w_name + " byte size mismatch (got " + std::to_string(ti->bytes) +
+              ", expected " + std::to_string(exp_bytes) + ")";
+        return false;
+    }
     out.use_rht = allow_rht && man.odce8_rht && is_odce8_rht_code(ti->code);
     if (is_odce8_rht_code(ti->code) && !out.use_rht) {
         err = "v2 matrix " + w_name + " uses quantized ODCE8 format '" + ti->format + "' without RHT enabled";
@@ -214,13 +242,18 @@ bool load_matrix(const strata::artifact::StrataFileReader& reader,
             return false;
         }
     }
-    if (!alloc_and_upload(reader, sec1_off, *ti, false, stage, owned, vram_bytes, out.p, err)) {
+    if (!alloc_and_upload(reader, sec1_off, sec1_len, *ti, false, stage, owned, vram_bytes, out.p, err)) {
         return false;
     }
     if (!b_name.empty()) {
         if (const V2TensorInfo* bi = man.find_tensor(b_name)) {
+            if (bi->code != -1 || bi->shape.size() != 1 || bi->shape[0] != out.rows ||
+                bi->bytes != static_cast<uint64_t>(out.rows) * sizeof(float)) {
+                err = "v2 bias tensor " + b_name + " shape/size mismatch";
+                return false;
+            }
             void* bp = nullptr;
-            if (!alloc_and_upload(reader, sec1_off, *bi, false, stage, owned, vram_bytes, bp, err)) {
+            if (!alloc_and_upload(reader, sec1_off, sec1_len, *bi, false, stage, owned, vram_bytes, bp, err)) {
                 return false;
             }
             out.bias = static_cast<float*>(bp);
@@ -231,8 +264,10 @@ bool load_matrix(const strata::artifact::StrataFileReader& reader,
 
 bool load_opt_norm(const strata::artifact::StrataFileReader& reader,
                    uint64_t sec1_off,
+                   uint64_t sec1_len,
                    const V2Manifest& man,
                    const std::string& name,
+                   int expected_dim,
                    bool plus1,
                    bool required,
                    std::vector<uint8_t>& stage,
@@ -249,8 +284,14 @@ bool load_opt_norm(const strata::artifact::StrataFileReader& reader,
         out = nullptr;
         return true;
     }
+    if (ti->code != -1 || ti->shape.size() != 1 || ti->shape[0] <= 0 ||
+        (expected_dim > 0 && ti->shape[0] != expected_dim) ||
+        ti->bytes != static_cast<uint64_t>(ti->shape[0]) * sizeof(float)) {
+        err = "v2 norm tensor " + name + " invalid format/shape/size";
+        return false;
+    }
     void* dp = nullptr;
-    if (!alloc_and_upload(reader, sec1_off, *ti, plus1, stage, owned, vram_bytes, dp, err)) {
+    if (!alloc_and_upload(reader, sec1_off, sec1_len, *ti, plus1, stage, owned, vram_bytes, dp, err)) {
         return false;
     }
     out = static_cast<float*>(dp);
@@ -351,18 +392,45 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
     }
 
     const uint64_t sec1_off = reader.header().sections[1].file_offset;
+    const uint64_t sec1_len = reader.header().sections[1].byte_length;
     std::vector<uint8_t> stage;
 
-    // 1. Load all odce8.rht_signs.<dim> arrays
+    // 1. Load & validate all odce8.rht_signs.<dim> arrays (must be +-1)
     const std::string sign_prefix = "odce8.rht_signs.";
     for (const auto& ti : man.trunk_tensors) {
         if (ti.name.rfind(sign_prefix, 0) == 0 && ti.code == -2 && ti.shape.size() == 1) {
-            const int dim = static_cast<int>(ti.shape[0]);
-            void* dp = nullptr;
-            if (!alloc_and_upload(reader, sec1_off, ti, false, stage, owned_allocs_, vram_bytes, dp, err)) {
+            const int64_t dim64 = ti.shape[0];
+            if (dim64 <= 0 || (dim64 % 256) != 0 || ti.bytes != static_cast<uint64_t>(dim64) ||
+                ti.offset > sec1_len || ti.bytes > sec1_len - ti.offset) {
+                err = "v2 invalid RHT sign tensor bounds/shape: " + ti.name;
                 destroy();
                 return false;
             }
+            const int dim = static_cast<int>(dim64);
+            stage.resize(static_cast<size_t>(ti.bytes));
+            if (!reader.read_at(sec1_off + ti.offset, stage.data(), static_cast<size_t>(ti.bytes), err)) {
+                err = "read tensor " + ti.name + ": " + err;
+                destroy();
+                return false;
+            }
+            for (size_t i = 0; i < stage.size(); ++i) {
+                const int8_t sv = static_cast<int8_t>(stage[i]);
+                if (sv != 1 && sv != -1) {
+                    err = "v2 invalid RHT sign value (!= +-1) in " + ti.name;
+                    destroy();
+                    return false;
+                }
+            }
+            void* dp = nullptr;
+            if (cudaMalloc(&dp, stage.size()) != cudaSuccess ||
+                cudaMemcpy(dp, stage.data(), stage.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (dp) cudaFree(dp);
+                err = "cudaMalloc/Memcpy failed for " + ti.name;
+                destroy();
+                return false;
+            }
+            owned_allocs_.push_back(dp);
+            vram_bytes += ti.bytes;
             rht_signs[dim] = static_cast<int8_t*>(dp);
         }
     }
@@ -382,7 +450,12 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
     embed_on_host = can_host_embed && (eh_req == 1 || (eh_req < 0 && auto_host_embed));
     if (embed_on_host) {
         const V2TensorInfo* eti = man.find_tensor("model.embed_tokens.weight");
-        if (!eti || eti->shape.size() != 2 || (eti->code != 0 && eti->code != 8)) {
+        uint64_t exp_emb_b = 0;
+        if (!eti || eti->shape.size() != 2 || eti->shape[0] <= 0 || eti->shape[1] != a.hidden_size ||
+            (eti->code != 0 && eti->code != 8) ||
+            !expected_v2_matrix_bytes(eti->code, static_cast<int>(eti->shape[0]), static_cast<int>(eti->shape[1]), exp_emb_b) ||
+            eti->bytes != exp_emb_b ||
+            eti->offset > sec1_len || eti->bytes > sec1_len - eti->offset) {
             err = "v2 model invalid embed_tokens tensor for host mode";
             destroy();
             return false;
@@ -400,13 +473,14 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
             return false;
         }
     } else {
-        if (!load_matrix(reader, sec1_off, man, "model.embed_tokens.weight", "", false,
+        if (!load_matrix(reader, sec1_off, sec1_len, man, "model.embed_tokens.weight", "", false,
                          stage, owned_allocs_, vram_bytes, rht_signs, embed, err)) {
             destroy();
             return false;
         }
     }
-    if (!load_opt_norm(reader, sec1_off, man, "model.norm.weight", plus1 && a.final_norm_plus1, true,
+    if (!load_opt_norm(reader, sec1_off, sec1_len, man, "model.norm.weight", a.hidden_size,
+                       plus1 && a.final_norm_plus1, true,
                        stage, owned_allocs_, vram_bytes, output_norm, err)) {
         destroy();
         return false;
@@ -415,7 +489,7 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
         lm_head = embed;
         lm_head_tied = true;
     } else {
-        if (!load_matrix(reader, sec1_off, man, "lm_head.weight", "", false,
+        if (!load_matrix(reader, sec1_off, sec1_len, man, "lm_head.weight", "", false,
                          stage, owned_allocs_, vram_bytes, rht_signs, lm_head, err)) {
             destroy();
             return false;
@@ -438,7 +512,7 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
         V2LayerWeights& lw = layers[static_cast<size_t>(il)];
 
         auto lm = [&](const std::string& sub, bool has_bias, V2Matrix& dst) -> bool {
-            return load_matrix(reader, sec1_off, man,
+            return load_matrix(reader, sec1_off, sec1_len, man,
                                p + "." + sub + ".weight",
                                has_bias ? (p + "." + sub + ".bias") : "",
                                true, stage, owned_allocs_, vram_bytes, rht_signs, dst, err);
@@ -447,7 +521,8 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
         if (a.attn_type == "mla") {
             if (a.q_lora_rank > 0) {
                 if (!lm("self_attn.q_a_proj", false, lw.q_a_proj) ||
-                    !load_opt_norm(reader, sec1_off, man, p + ".self_attn.q_a_layernorm.weight", plus1, true,
+                    !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".self_attn.q_a_layernorm.weight",
+                                   a.q_lora_rank, plus1, true,
                                    stage, owned_allocs_, vram_bytes, lw.q_a_norm, err) ||
                     !lm("self_attn.q_b_proj", false, lw.q_b_proj)) {
                     destroy();
@@ -461,7 +536,8 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
             }
             V2Matrix kvb_tmp;
             if (!lm("self_attn.kv_a_proj_with_mqa", false, lw.kv_a_proj) ||
-                !load_opt_norm(reader, sec1_off, man, p + ".self_attn.kv_a_layernorm.weight", plus1, true,
+                !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".self_attn.kv_a_layernorm.weight",
+                               a.kv_lora_rank, plus1, true,
                                stage, owned_allocs_, vram_bytes, lw.kv_a_norm, err) ||
                 !lm("self_attn.kv_b_proj", false, kvb_tmp) ||
                 !lm("self_attn.o_proj", false, lw.o_proj)) {
@@ -503,17 +579,24 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
                 ? (p + ".block_sparse_moe.gate.weight")
                 : (p + ".mlp.gate.weight");
             const V2TensorInfo* rti = man.find_tensor(r_name);
-            if (!rti) {
-                err = "v2 MoE layer missing router tensor: " + r_name;
+            if (!rti || rti->shape.size() != 2 || rti->shape[0] != a.n_experts || rti->shape[1] != a.hidden_size ||
+                rti->bytes != static_cast<uint64_t>(a.n_experts) * static_cast<uint64_t>(a.hidden_size) * sizeof(float)) {
+                err = "v2 MoE layer missing or invalid router tensor: " + r_name;
                 destroy();
                 return false;
             }
-            if (!alloc_and_upload_f32(reader, sec1_off, *rti, stage, owned_allocs_, vram_bytes, lw.router_w, err)) {
+            if (!alloc_and_upload_f32(reader, sec1_off, sec1_len, *rti, stage, owned_allocs_, vram_bytes, lw.router_w, err)) {
                 destroy();
                 return false;
             }
             if (const V2TensorInfo* bti = man.find_tensor(p + ".mlp.gate.e_score_correction_bias")) {
-                if (!alloc_and_upload_f32(reader, sec1_off, *bti, stage, owned_allocs_, vram_bytes, lw.exp_bias, err)) {
+                if (bti->shape.size() != 1 || bti->shape[0] != a.n_experts ||
+                    bti->bytes != static_cast<uint64_t>(a.n_experts) * sizeof(float)) {
+                    err = "v2 MoE layer invalid router bias tensor for layer " + std::to_string(il);
+                    destroy();
+                    return false;
+                }
+                if (!alloc_and_upload_f32(reader, sec1_off, sec1_len, *bti, stage, owned_allocs_, vram_bytes, lw.exp_bias, err)) {
                     destroy();
                     return false;
                 }
@@ -583,17 +666,17 @@ bool V2Model::load(const std::string& path, int dev, std::string& err, int embed
             }
         }
 
-        if (!load_opt_norm(reader, sec1_off, man, p + ".input_layernorm.weight", plus1, true,
+        if (!load_opt_norm(reader, sec1_off, sec1_len, man, p + ".input_layernorm.weight", a.hidden_size, plus1, true,
                            stage, owned_allocs_, vram_bytes, lw.input_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".post_attention_layernorm.weight", plus1, true,
+            !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".post_attention_layernorm.weight", a.hidden_size, plus1, true,
                            stage, owned_allocs_, vram_bytes, lw.post_attn_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".pre_feedforward_layernorm.weight", plus1, false,
+            !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".pre_feedforward_layernorm.weight", a.hidden_size, plus1, false,
                            stage, owned_allocs_, vram_bytes, lw.pre_ffn_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".post_feedforward_layernorm.weight", plus1, false,
+            !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".post_feedforward_layernorm.weight", a.hidden_size, plus1, false,
                            stage, owned_allocs_, vram_bytes, lw.post_ffn_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.q_norm.weight", plus1 && a.qk_norm_plus1, a.qk_norm,
+            !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".self_attn.q_norm.weight", a.head_dim, plus1 && a.qk_norm_plus1, a.qk_norm,
                            stage, owned_allocs_, vram_bytes, lw.q_norm, err) ||
-            !load_opt_norm(reader, sec1_off, man, p + ".self_attn.k_norm.weight", plus1 && a.qk_norm_plus1, a.qk_norm,
+            !load_opt_norm(reader, sec1_off, sec1_len, man, p + ".self_attn.k_norm.weight", a.head_dim, plus1 && a.qk_norm_plus1, a.qk_norm,
                            stage, owned_allocs_, vram_bytes, lw.k_norm, err)) {
             destroy();
             return false;

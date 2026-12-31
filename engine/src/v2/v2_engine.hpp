@@ -39,6 +39,9 @@ struct V2CliOpts {
     bool version = false;
     int embed_host = -1;         // --embed-host on|off|auto (-1 auto)
     FILE* proto_out = nullptr;   // optional pre-redirected stdout stream from q4_main --serve
+    bool verify = false;         // --verify: full SHA-256 verification of all sections
+    bool chunk_set = false;      // true if user explicitly passed --chunk / --max-tokens
+    bool ctx_set = false;        // true if user explicitly passed --max-ctx / --max-context
 };
 
 struct V2KvCache {

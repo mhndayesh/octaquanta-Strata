@@ -92,6 +92,7 @@ public:
 
     bool read_section(uint32_t section_id, std::vector<uint8_t>& out, std::string& err) const;
     bool read_at(uint64_t abs_offset, void* dst, size_t bytes, std::string& err) const;
+    bool verify_all_sections(std::string& err) const;
 
     // Convenience: read one expert body from Section 4 by [moe_layer * n_experts + rank]
     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const;

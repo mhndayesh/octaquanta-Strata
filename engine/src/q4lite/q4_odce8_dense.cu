@@ -5,6 +5,11 @@
 
 #include <cuda_fp16.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -1499,9 +1504,18 @@ struct DenseCodecTune {
     int decode_pairlut = 0;   // 1=LDS pair_lut (QTIP25/30), 0=256B LDS s_qlut
     int prefill_pairlut = 0;  // 1=LDS pair_lut (QTIP25/30), 0=256B LDS s_qlut
     int wmma_mode = 0;        // 0=tiled, 1=legacy
-    int prefill_tile = 2;     // 0=32x128, 1=64x128, 2=128x128
+    int prefill_tile = 0;     // 0=32x128, 1=64x128 (2=128x128 disabled due to VGPR spilling)
     bool loaded = false;
 };
+
+static inline bool valid_dense_tune_fields(int dm, int blk, int dpl, int ppl, int wm, int pt) {
+    return dm >= 0 && dm <= 4 &&
+           blk >= 32 && blk <= 16384 &&
+           (dpl == 0 || dpl == 1) &&
+           (ppl == 0 || ppl == 1) &&
+           (wm == 0 || wm == 1) &&
+           (pt == 0 || pt == 1);
+}
 
 DenseCodecTune g_dense_tune[64][16];
 
@@ -1804,7 +1818,7 @@ float bench_one_dense_prefill(const uint8_t* W, int rows, int K, const strata::l
 
 template <int C>
 DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq,
-                                  float* out, int cu_count, bool tune_tc, bool use_cuda_imma, cudaStream_t s) {
+                                  int N, float* out, int cu_count, bool tune_tc, bool use_cuda_imma, cudaStream_t s) {
     DenseCodecTune best = default_dense_tune(C, cu_count);
     const int b4 = std::max(64, cu_count * 4);
     const int b8 = std::max(128, cu_count * 8);
@@ -1831,7 +1845,7 @@ DenseCodecTune autotune_codec_gpu(const uint8_t* W, int rows, int K, const strat
     if (tune_tc) {
         float best_pf = 1e9f;
         auto try_pf = [&](int tile, int pl) {
-            const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, 256, out, pl, tile, use_cuda_imma, s);
+            const float ms = bench_one_dense_prefill<C>(W, rows, K, xq, N, out, pl, tile, use_cuda_imma, s);
             if (ms < best_pf) {
                 best_pf = ms;
                 best.prefill_tile = tile;
@@ -1969,22 +1983,30 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         std::ifstream ifs(cpath);
         std::string line;
         bool ok_hdr = false;
+        bool ok_arch = false;
+        bool ok_cu = false;
+        bool ok_mask = false;
         DenseCodecTune tmp[16];
         for (int c = 0; c < 16; ++c) tmp[c] = default_dense_tune(c, cu_count);
         while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "schema=3") { ok_hdr = true; continue; }
-            int c = 0, dm = 0, blk = 256, dpl = 0, ppl = 0, wm = 0, pt = 2;
-            if (std::sscanf(line.c_str(), "c%d=%d,%d,%d,%d,%d,%d", &c, &dm, &blk, &dpl, &ppl, &wm, &pt) == 7 && c >= 0 && c < 16) {
+            if (line == ("gpu_arch=" + arch)) { ok_arch = true; continue; }
+            if (line == ("cu_count=" + std::to_string(cu_count))) { ok_cu = true; continue; }
+            if (line == ("code_mask=" + std::to_string(code_mask))) { ok_mask = true; continue; }
+            int c = 0, dm = 0, blk = 256, dpl = 0, ppl = 0, wm = 0, pt = 0;
+            if (std::sscanf(line.c_str(), "c%d=%d,%d,%d,%d,%d,%d", &c, &dm, &blk, &dpl, &ppl, &wm, &pt) == 7 &&
+                c >= 0 && c < 16 && valid_dense_tune_fields(dm, blk, dpl, ppl, wm, pt)) {
                 tmp[c].decode_mode = dm;
-                tmp[c].decode_blocks = std::max(32, blk);
-                tmp[c].decode_pairlut = dpl ? 1 : 0;
-                tmp[c].prefill_pairlut = ppl ? 1 : 0;
+                tmp[c].decode_blocks = blk;
+                tmp[c].decode_pairlut = dpl;
+                tmp[c].prefill_pairlut = ppl;
                 tmp[c].wmma_mode = wm;
-                tmp[c].prefill_tile = (pt >= 0 && pt <= 2) ? pt : 2;
+                tmp[c].prefill_tile = pt;
                 tmp[c].loaded = true;
             }
         }
-        if (ok_hdr) {
+        if (ok_hdr && ok_arch && ok_cu && ok_mask) {
             bool all_found = true;
             for (int c : {4, 11, 12, 13}) {
                 if ((code_mask & (1u << c)) && !tmp[c].loaded) all_found = false;
@@ -2000,8 +2022,10 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         }
     }
 
-    // Cache miss: run fast micro-benchmark (~200-500 ms) using a tiny scratch buffer (< 16 MiB)
-    const int rows = 4096, K = 4096, N = 256;
+    // Cache miss: run fast micro-benchmark (~200-500 ms) using a bounded scratch buffer
+    const int rows = ((std::min(std::max(H, 2048), 6656) + 255) & ~255);
+    const int K = rows;
+    const int N = 512;
     const size_t w_bytes = static_cast<size_t>(rows) * (K / 256) * 134;
     const size_t x_bytes = static_cast<size_t>(N) * (K / 64) * sizeof(strata::ling32::gpu::Q8Blk);
     const size_t o_bytes = static_cast<size_t>(N) * rows * sizeof(float);
@@ -2024,6 +2048,12 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
     }
     // Note: d_w is overwritten below with pseudo-random bytes for realistic cache/LDS behavior
     cudaMemsetAsync(d_xq, 0x01, x_bytes, s);
+    // Warm up GPU clocks before timing micro-benchmarks
+    for (int wi = 0; wi < 8; ++wi) {
+        launch_q8_code<4>(d_w, rows, K, d_xq, 1, d_out, rows, 0, s);
+    }
+    cudaStreamSynchronize(s);
+
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0);
     cudaEventCreate(&t1);
@@ -2031,22 +2061,22 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
 
     // Pseudo-random fill on host (1x on cache miss) so LUT lookups experience realistic bank-conflict/occupancy behavior
     std::vector<uint32_t> h_rand(w_bytes / 4);
-        uint32_t rng = 0x9E3779B9u;
-        for (size_t i = 0; i < h_rand.size(); ++i) {
-            rng = rng * 1664525u + 1013904223u;
-            h_rand[i] = rng;
-        }
-        cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = 0; i < h_rand.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_rand[i] = rng;
+    }
+    cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
 
     const bool use_amd_wmma = dense_wmma_enabled(device);
     const bool use_cuda_imma = dense_cuda_imma_enabled(device);
     const bool tune_tc = use_amd_wmma || use_cuda_imma;
     for (int c : {4, 11, 12, 13}) {
         if (!(code_mask & (1u << c))) continue;
-        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
-        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
-        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
-        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        if (c == 4)       g_dense_tune[device][c] = autotune_codec_gpu<4>(d_w, rows, K, d_xq, N, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 11) g_dense_tune[device][c] = autotune_codec_gpu<11>(d_w, rows, K, d_xq, N, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 12) g_dense_tune[device][c] = autotune_codec_gpu<12>(d_w, rows, K, d_xq, N, d_out, cu_count, tune_tc, use_cuda_imma, s);
+        else if (c == 13) g_dense_tune[device][c] = autotune_codec_gpu<13>(d_w, rows, K, d_xq, N, d_out, cu_count, tune_tc, use_cuda_imma, s);
     }
 
     cudaEventRecord(t1, s);
@@ -2061,20 +2091,49 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
 
     try {
         std::filesystem::create_directories(cdir);
-        std::ofstream ofs(cpath);
-        if (ofs) {
-            ofs << "schema=3\n"
-                << "gpu_arch=" << arch << "\n"
-                << "cu_count=" << cu_count << "\n"
-                << "code_mask=" << code_mask << "\n";
-            for (int c : {4, 11, 12, 13}) {
-                if (!(code_mask & (1u << c))) continue;
-                const auto& tc = g_dense_tune[device][c];
-                ofs << "c" << c << "=" << tc.decode_mode << "," << tc.decode_blocks << ","
-                    << tc.decode_pairlut << "," << tc.prefill_pairlut << "," << tc.wmma_mode << "," << tc.prefill_tile << "\n";
+#if defined(_WIN32)
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        const std::filesystem::path tmp_path = cpath.string() + ".tmp." + std::to_string(pid);
+        bool wrote = false;
+        {
+            std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
+            if (ofs) {
+                ofs << "schema=3\n"
+                    << "gpu_arch=" << arch << "\n"
+                    << "cu_count=" << cu_count << "\n"
+                    << "code_mask=" << code_mask << "\n";
+                for (int c : {4, 11, 12, 13}) {
+                    if (!(code_mask & (1u << c))) continue;
+                    const auto& tc = g_dense_tune[device][c];
+                    ofs << "c" << c << "=" << tc.decode_mode << "," << tc.decode_blocks << ","
+                        << tc.decode_pairlut << "," << tc.prefill_pairlut << "," << tc.wmma_mode << "," << tc.prefill_tile << "\n";
+                }
+                ofs.flush();
+                wrote = ofs.good();
             }
-            std::fprintf(stderr, "[OctaQuanta AutoTune] Tuned & cached v2 (%s, %d CUs) in %.0f ms -> %s\n",
-                         arch.c_str(), cu_count, tune_ms, cpath.string().c_str());
+        }
+        if (wrote) {
+            std::error_code rec;
+            std::filesystem::rename(tmp_path, cpath, rec);
+            if (rec) {
+                std::error_code rm_ec;
+                std::filesystem::remove(cpath, rm_ec);
+                rec.clear();
+                std::filesystem::rename(tmp_path, cpath, rec);
+            }
+            if (rec) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+            } else {
+                std::fprintf(stderr, "[OctaQuanta AutoTune] Tuned & cached v2 (%s, %d CUs) in %.0f ms -> %s\n",
+                             arch.c_str(), cu_count, tune_ms, cpath.string().c_str());
+            }
+        } else {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
         }
     } catch (...) {
         // Non-fatal: keep tuned config in memory if cache dir is not writable

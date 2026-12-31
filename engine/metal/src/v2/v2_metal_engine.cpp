@@ -59,14 +59,44 @@ RopeArgs make_rope_args(const strata::v2::V2ArchSpec& a, int il) {
     return rp;
 }
 
+const strata::v2::V2TensorInfo* find_v2_tensor(
+        const strata::v2::V2Manifest& man,
+        const std::string& hf_name,
+        const std::string& legacy_gguf_name = "") {
+    if (const auto* t = man.find_tensor(hf_name)) return t;
+    if (!legacy_gguf_name.empty()) return man.find_tensor(legacy_gguf_name);
+    return nullptr;
+}
+
+bool expected_v2_matrix_bytes(int code, int rows, int cols, uint64_t& out_bytes) {
+    if (rows <= 0 || cols <= 0) return false;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t c = static_cast<uint64_t>(cols);
+    switch (code) {
+    case -1: out_bytes = r * c * 4ull; return true;
+    case 0:  out_bytes = r * c * 2ull; return true;
+    case 4:  if (cols % 256) return false; out_bytes = r * (c / 256ull) * 134ull; return true;
+    case 8:  if (cols % 256) return false; out_bytes = r * (c / 256ull) * 262ull; return true;
+    case 11: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 70ull;  return true;
+    case 12: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 86ull;  return true;
+    case 13: if (cols % 256) return false; out_bytes = r * (c / 256ull) * 102ull; return true;
+    default: return false;
+    }
+}
+
 bool upload_tensor(mtl::Context& ctx,
                    const strata::artifact::StrataFileReader& reader,
                    uint64_t sec1_off,
+                   uint64_t sec1_len,
                    const strata::v2::V2TensorInfo& ti,
                    bool add_plus1_f32,
                    mtl::Buffer& out,
                    std::string& err) {
     if (ti.bytes == 0) return true;
+    if (ti.offset > sec1_len || ti.bytes > sec1_len - ti.offset) {
+        err = "v2 metal tensor " + ti.name + " exceeds Section 1 bounds";
+        return false;
+    }
     out = ctx.alloc(static_cast<size_t>(ti.bytes));
     if (!reader.read_at(sec1_off + ti.offset, out.ptr, static_cast<size_t>(ti.bytes), err)) {
         err = "read tensor " + ti.name + ": " + err;
@@ -83,32 +113,92 @@ bool upload_tensor(mtl::Context& ctx,
 bool load_mat(mtl::Context& ctx,
               const strata::artifact::StrataFileReader& reader,
               uint64_t sec1_off,
+              uint64_t sec1_len,
               const strata::v2::V2Manifest& man,
-              const std::string& w_name,
-              const std::string& b_name,
+              const std::string& hf_w_name,
+              const std::string& gguf_w_name,
+              const std::string& hf_b_name,
+              const std::string& gguf_b_name,
+              const std::map<int, mtl::Buffer>& rht_signs,
               bool allow_rht,
               V2MetalMatrix& out,
               std::string& err) {
-    const auto* ti = man.find_tensor(w_name);
-    if (!ti) { err = "v2 metal missing tensor: " + w_name; return false; }
+    const auto* ti = find_v2_tensor(man, hf_w_name, gguf_w_name);
+    if (!ti) { err = "v2 metal missing tensor: " + hf_w_name; return false; }
+    if (ti->shape.size() != 2 || ti->shape[0] <= 0 || ti->shape[1] <= 0) {
+        err = "v2 metal invalid 2D shape for " + ti->name;
+        return false;
+    }
     if (ti->code != -1 && ti->code != 0 && ti->code != 4 && ti->code != 8 &&
         ti->code != 11 && ti->code != 12 && ti->code != 13) {
-        err = "v2 metal unsupported tensor code " + std::to_string(ti->code) + " for " + w_name;
+        err = "v2 metal unsupported tensor code " + std::to_string(ti->code) + " for " + ti->name;
+        return false;
+    }
+    const int rows = static_cast<int>(ti->shape[0]);
+    const int cols = static_cast<int>(ti->shape[1]);
+    uint64_t exp_bytes = 0;
+    if (!expected_v2_matrix_bytes(ti->code, rows, cols, exp_bytes) || ti->bytes != exp_bytes) {
+        err = "v2 metal byte size mismatch for " + ti->name;
         return false;
     }
     out = V2MetalMatrix{};
     out.code = ti->code;
-    out.rows = static_cast<int>(ti->shape[0]);
-    out.cols = static_cast<int>(ti->shape[1]);
+    out.rows = rows;
+    out.cols = cols;
     out.use_rht = allow_rht && man.odce8_rht && strata::v2::is_odce8_rht_code(ti->code);
-    if (!upload_tensor(ctx, reader, sec1_off, *ti, false, out.buf, err)) return false;
-    if (!b_name.empty()) {
-        if (const auto* bi = man.find_tensor(b_name)) {
-            if (!upload_tensor(ctx, reader, sec1_off, *bi, false, out.bias, err)) return false;
+    if (strata::v2::is_odce8_rht_code(ti->code) && !out.use_rht) {
+        err = "v2 metal ODCE8 matrix " + ti->name + " requires RHT enabled";
+        return false;
+    }
+    if (out.use_rht) {
+        if ((rows % 256) != 0 || (cols % 256) != 0) {
+            err = "v2 metal RHT matrix " + ti->name + " requires rows and cols % 256 == 0";
+            return false;
+        }
+        if (!rht_signs.count(cols) || !rht_signs.count(rows)) {
+            err = "v2 metal missing odce8.rht_signs for " + ti->name;
+            return false;
+        }
+    }
+    if (!upload_tensor(ctx, reader, sec1_off, sec1_len, *ti, false, out.buf, err)) return false;
+    if (!hf_b_name.empty()) {
+        if (const auto* bi = find_v2_tensor(man, hf_b_name, gguf_b_name)) {
+            if (bi->code != -1 || bi->shape.size() != 1 || bi->shape[0] != rows ||
+                bi->bytes != static_cast<uint64_t>(rows) * sizeof(float)) {
+                err = "v2 metal invalid bias tensor " + bi->name;
+                return false;
+            }
+            if (!upload_tensor(ctx, reader, sec1_off, sec1_len, *bi, false, out.bias, err)) return false;
         }
     }
     out.valid = true;
     return true;
+}
+
+bool load_norm(mtl::Context& ctx,
+               const strata::artifact::StrataFileReader& reader,
+               uint64_t sec1_off,
+               uint64_t sec1_len,
+               const strata::v2::V2Manifest& man,
+               const std::string& hf_name,
+               const std::string& gguf_name,
+               int expected_dim,
+               bool plus1,
+               bool required,
+               mtl::Buffer& out,
+               std::string& err) {
+    const auto* t = find_v2_tensor(man, hf_name, gguf_name);
+    if (!t) {
+        if (required) { err = "v2 metal missing norm tensor: " + hf_name; return false; }
+        return true;
+    }
+    if (t->code != -1 || t->shape.size() != 1 ||
+        (expected_dim > 0 && t->shape[0] != expected_dim) ||
+        t->bytes != static_cast<uint64_t>(t->shape[0]) * sizeof(float)) {
+        err = "v2 metal invalid norm tensor: " + t->name;
+        return false;
+    }
+    return upload_tensor(ctx, reader, sec1_off, sec1_len, *t, plus1, out, err);
 }
 
 std::vector<int> parse_csv_ids(const std::string& s) {
@@ -184,7 +274,8 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
     }
 
     const uint64_t sec1_off = reader.header().sections[1].file_offset;
-    if (reader.header().sections[1].byte_length == 0) {
+    const uint64_t sec1_len = reader.header().sections[1].byte_length;
+    if (sec1_len == 0) {
         err = "v2 model missing section 1 (weights)";
         return false;
     }
@@ -195,55 +286,95 @@ bool V2MetalEngine::load(const std::string& path, const V2MetalOptions& opts, st
         const std::string pfx = "odce8.rht_signs.";
         if (t.name.rfind(pfx, 0) == 0) {
             const int dim = static_cast<int>(std::strtol(t.name.c_str() + pfx.size(), nullptr, 10));
-            if (dim > 0) {
-                mtl::Buffer sb;
-                if (!upload_tensor(ctx_, reader, sec1_off, t, false, sb, err)) return false;
-                rht_signs_[dim] = std::move(sb);
+            if (dim <= 0 || (dim % 256) != 0 || t.code != -2 || t.bytes != static_cast<uint64_t>(dim)) {
+                err = "v2 metal invalid RHT sign tensor: " + t.name;
+                return false;
             }
+            mtl::Buffer sb;
+            if (!upload_tensor(ctx_, reader, sec1_off, sec1_len, t, false, sb, err)) return false;
+            const int8_t* sp = sb.as<int8_t>();
+            for (int i = 0; i < dim; ++i) {
+                if (sp[i] != 1 && sp[i] != -1) {
+                    err = "v2 metal invalid RHT sign value (!= +-1) in " + t.name;
+                    return false;
+                }
+            }
+            rht_signs_[dim] = std::move(sb);
         }
     }
 
     const auto& a = man_.arch;
     const bool plus1 = a.is_rmsnorm_plus1();
-    if (!load_mat(ctx_, reader, sec1_off, man_, "tok_embd.weight", "", false, embed_, err)) return false;
-    if (const auto* nw = man_.find_tensor("output_norm.weight")) {
-        if (!upload_tensor(ctx_, reader, sec1_off, *nw, plus1 && a.final_norm_plus1, output_norm_, err)) return false;
-    }
-    if (a.tie_word_embeddings || !man_.find_tensor("output.weight")) {
+    if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                  "model.embed_tokens.weight", "tok_embd.weight", "", "",
+                  rht_signs_, false, embed_, err)) return false;
+    if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                   "model.norm.weight", "output_norm.weight", a.hidden_size,
+                   plus1 && a.final_norm_plus1, true, output_norm_, err)) return false;
+    if (a.tie_word_embeddings || !find_v2_tensor(man_, "lm_head.weight", "output.weight")) {
         lm_head_tied_ = true;
     } else {
         lm_head_tied_ = false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, "output.weight", "", true, lm_head_, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      "lm_head.weight", "output.weight", "", "",
+                      rht_signs_, true, lm_head_, err)) return false;
     }
 
     layers_.resize(static_cast<size_t>(a.n_layers));
     const int kv_fmt = opts_.kv_format;
     for (int il = 0; il < a.n_layers; ++il) {
         auto& lw = layers_[static_cast<size_t>(il)];
-        const std::string p = "blk." + std::to_string(il) + ".";
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "attn_q.weight", p + "attn_q.bias", true, lw.q_proj, err)) return false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "attn_k.weight", p + "attn_k.bias", true, lw.k_proj, err)) return false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "attn_v.weight", p + "attn_v.bias", true, lw.v_proj, err)) return false;
-        if (a.attn_gate && man_.find_tensor(p + "attn_gate.weight")) {
-            if (!load_mat(ctx_, reader, sec1_off, man_, p + "attn_gate.weight", "", true, lw.attn_gate_proj, err)) return false;
+        const std::string hp = "model.layers." + std::to_string(il) + ".";
+        const std::string gp = "blk." + std::to_string(il) + ".";
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "self_attn.q_proj.weight", gp + "attn_q.weight",
+                      hp + "self_attn.q_proj.bias", gp + "attn_q.bias",
+                      rht_signs_, true, lw.q_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "self_attn.k_proj.weight", gp + "attn_k.weight",
+                      hp + "self_attn.k_proj.bias", gp + "attn_k.bias",
+                      rht_signs_, true, lw.k_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "self_attn.v_proj.weight", gp + "attn_v.weight",
+                      hp + "self_attn.v_proj.bias", gp + "attn_v.bias",
+                      rht_signs_, true, lw.v_proj, err)) return false;
+        if (a.attn_gate) {
+            if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                          hp + "self_attn.gate_proj.weight", gp + "attn_gate.weight", "", "",
+                          rht_signs_, true, lw.attn_gate_proj, err)) return false;
         }
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "attn_output.weight", p + "attn_output.bias", true, lw.o_proj, err)) return false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "ffn_gate.weight", "", true, lw.gate_proj, err)) return false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "ffn_up.weight", "", true, lw.up_proj, err)) return false;
-        if (!load_mat(ctx_, reader, sec1_off, man_, p + "ffn_down.weight", "", true, lw.down_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "self_attn.o_proj.weight", gp + "attn_output.weight",
+                      hp + "self_attn.o_proj.bias", gp + "attn_output.bias",
+                      rht_signs_, true, lw.o_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "mlp.gate_proj.weight", gp + "ffn_gate.weight", "", "",
+                      rht_signs_, true, lw.gate_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "mlp.up_proj.weight", gp + "ffn_up.weight", "", "",
+                      rht_signs_, true, lw.up_proj, err)) return false;
+        if (!load_mat(ctx_, reader, sec1_off, sec1_len, man_,
+                      hp + "mlp.down_proj.weight", gp + "ffn_down.weight", "", "",
+                      rht_signs_, true, lw.down_proj, err)) return false;
 
-        if (const auto* t = man_.find_tensor(p + "attn_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1, lw.input_norm, err)) return false;
-        if (const auto* t = man_.find_tensor(p + "post_attention_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1, lw.post_attn_norm, err)) return false;
-        if (const auto* t = man_.find_tensor(p + "ffn_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1, lw.pre_ffn_norm, err)) return false;
-        if (const auto* t = man_.find_tensor(p + "post_ffw_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1, lw.post_ffn_norm, err)) return false;
-        if (const auto* t = man_.find_tensor(p + "attn_q_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1 && a.qk_norm_plus1, lw.q_norm, err)) return false;
-        if (const auto* t = man_.find_tensor(p + "attn_k_norm.weight"))
-            if (!upload_tensor(ctx_, reader, sec1_off, *t, plus1 && a.qk_norm_plus1, lw.k_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "input_layernorm.weight", gp + "attn_norm.weight",
+                       a.hidden_size, plus1, true, lw.input_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "pre_feedforward_layernorm.weight", gp + "ffn_norm.weight",
+                       a.hidden_size, plus1, false, lw.pre_ffn_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "post_attention_layernorm.weight", gp + "post_attention_norm.weight",
+                       a.hidden_size, plus1, a.post_norm || !lw.pre_ffn_norm.handle, lw.post_attn_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "post_feedforward_layernorm.weight", gp + "post_ffw_norm.weight",
+                       a.hidden_size, plus1, a.post_norm && lw.pre_ffn_norm.handle, lw.post_ffn_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "self_attn.q_norm.weight", gp + "attn_q_norm.weight",
+                       a.head_dim, plus1 && a.qk_norm_plus1, a.qk_norm, lw.q_norm, err)) return false;
+        if (!load_norm(ctx_, reader, sec1_off, sec1_len, man_,
+                       hp + "self_attn.k_norm.weight", gp + "attn_k_norm.weight",
+                       a.head_dim, plus1 && a.qk_norm_plus1, a.qk_norm, lw.k_norm, err)) return false;
 
         const bool has_sw = a.layer_has_sliding_window(il);
         lw.kv_cap = has_sw ? std::min(opts_.max_ctx, a.sliding_window + opts_.max_tokens) : opts_.max_ctx;
@@ -465,8 +596,9 @@ bool V2MetalEngine::forward(const std::vector<int>& ids, std::vector<float>& log
                       {mtl::Arg::B(d_h_), mtl::Arg::B(d_o_), mtl::Arg::V<int32_t>(n * H)},
                       {static_cast<uint32_t>((n * H + 255) / 256), 1, 1}, {256, 1, 1}});
 
+        const mtl::Buffer& ffn_norm = lw.pre_ffn_norm.handle ? lw.pre_ffn_norm : lw.post_attn_norm;
         ds.push_back({&p_rmsnorm_,
-                      {mtl::Arg::B(d_h_), mtl::Arg::B(lw.pre_ffn_norm), mtl::Arg::B(d_x_),
+                      {mtl::Arg::B(d_h_), mtl::Arg::B(ffn_norm), mtl::Arg::B(d_x_),
                        mtl::Arg::V<int32_t>(H), mtl::Arg::V<float>(eps)},
                       {static_cast<uint32_t>(n), 1, 1}, {256, 1, 1}});
         encode_linear_(ds, lw.gate_proj, d_x_, d_rot_, n, d_gate_);
@@ -520,7 +652,7 @@ bool V2MetalEngine::forward(const std::vector<int>& ids, std::vector<float>& log
 int run_v2_metal_cli(int argc, char** argv) {
     std::string model, ids_csv, kv = "fp16";
     int gen = 0, max_ctx = 8192, max_tokens = 256;
-    bool info = false;
+    bool info = false, verify = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
@@ -531,10 +663,20 @@ int run_v2_metal_cli(int argc, char** argv) {
         else if (a == "--max-tokens" || a == "--chunk") max_tokens = static_cast<int>(std::strtol(next(), nullptr, 10));
         else if (a == "--kv") kv = next();
         else if (a == "--info") info = true;
+        else if (a == "--verify") verify = true;
     }
     if (model.empty()) {
-        std::fprintf(stderr, "usage: strata-v2-metal --model PATH [--info | --ids 1,2,3 --gen N --max-ctx N --kv fp16|int8|q4]\n");
+        std::fprintf(stderr, "usage: strata-v2-metal --model PATH [--info] [--verify] [--ids 1,2,3 --gen N --max-ctx N --kv fp16|int8|q4]\n");
         return 2;
+    }
+    if (verify) {
+        strata::artifact::StrataFileReader vr;
+        std::string verr;
+        if (!vr.open(model, verr) || !vr.verify_all_sections(verr)) {
+            std::fprintf(stderr, "strata-v2-metal verify FAILED: %s\n", verr.c_str());
+            return 1;
+        }
+        std::printf("strata-v2-metal sha256: all sections verified OK\n");
     }
     V2MetalOptions opts;
     opts.max_ctx = max_ctx;
@@ -561,9 +703,17 @@ int run_v2_metal_cli(int argc, char** argv) {
     }
     std::vector<float> logits;
     int next_tok = 0;
-    if (!eng.forward(ids, logits, &next_tok, err)) {
-        std::fprintf(stderr, "strata-v2-metal prefill: %s\n", err.c_str());
-        return 1;
+    const size_t chunk_lim = static_cast<size_t>(std::max(1, opts.max_tokens));
+    for (size_t done = 0; done < ids.size(); ) {
+        const size_t n_chunk = std::min(chunk_lim, ids.size() - done);
+        const bool is_last = (done + n_chunk == ids.size());
+        std::vector<int> chunk(ids.begin() + static_cast<ptrdiff_t>(done),
+                               ids.begin() + static_cast<ptrdiff_t>(done + n_chunk));
+        if (!eng.forward(chunk, logits, is_last ? &next_tok : nullptr, err)) {
+            std::fprintf(stderr, "strata-v2-metal prefill: %s\n", err.c_str());
+            return 1;
+        }
+        done += n_chunk;
     }
     std::vector<int> out;
     for (int i = 0; i < gen; ++i) {

@@ -6,9 +6,11 @@
 #include "q4_codec.hpp"
 #include "sycl_runtime.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 namespace sy = strata::sy;
 
@@ -40,9 +42,9 @@ inline float sy_act_fn(float g, float u, int act_type) {
 inline float sy_rope_freq(int idx, int rope_dim, double base, int scale_kind, float factor,
                           int orig_ctx, float low_f, float high_f, float beta_fast, float beta_slow) {
     float inv_f = 1.0f / sycl::pow(static_cast<float>(base), static_cast<float>(2 * idx) / static_cast<float>(rope_dim));
-    if (scale_kind == 1 && factor > 1.0f) {
+    if (scale_kind == 1 && factor > 0.0f) {
         inv_f /= factor;
-    } else if (scale_kind == 2 && factor > 1.0f && orig_ctx > 0) {
+    } else if (scale_kind == 2 && factor > 0.0f && orig_ctx > 0) {
         const float wavelen = 6.283185307179586f / inv_f;
         const float low_w = static_cast<float>(orig_ctx) / low_f;
         const float high_w = static_cast<float>(orig_ctx) / high_f;
@@ -168,36 +170,50 @@ inline float sy_decode_dot_f32(const uint8_t* blk, int code, int lane,
 }
 
 inline const uint8_t* sy_e8p12_tab_dev(cudaStream_t s = nullptr) {
-    static uint8_t* tabs[64] = {};
+    static std::atomic<uint8_t*> tabs[64]{};
+    static std::mutex mu;
     int dev = 0;
     (void)cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) dev = 0;
-    if (!tabs[dev]) {
-        const auto& t = strata::q4lite::e8p12_tables();
-        uint8_t host[2048 + 256];
-        std::memcpy(host, t.tab, 2048);
-        std::memcpy(host + 2048, t.par, 256);
-        void* p = nullptr;
-        (void)cudaMalloc(&p, sizeof(host));
-        tabs[dev] = static_cast<uint8_t*>(p);
-        sy::queue_of(s).memcpy(tabs[dev], host, sizeof(host)).wait();
+    uint8_t* p_cur = tabs[dev].load(std::memory_order_acquire);
+    if (!p_cur) {
+        std::lock_guard<std::mutex> lk(mu);
+        p_cur = tabs[dev].load(std::memory_order_relaxed);
+        if (!p_cur) {
+            const auto& t = strata::q4lite::e8p12_tables();
+            uint8_t host[2048 + 256];
+            std::memcpy(host, t.tab, 2048);
+            std::memcpy(host + 2048, t.par, 256);
+            void* p = nullptr;
+            (void)cudaMalloc(&p, sizeof(host));
+            p_cur = static_cast<uint8_t*>(p);
+            sy::queue_of(s).memcpy(p_cur, host, sizeof(host)).wait();
+            tabs[dev].store(p_cur, std::memory_order_release);
+        }
     }
-    return tabs[dev];
+    return p_cur;
 }
 
 inline const int8_t* sy_qtip_lut_dev(cudaStream_t s = nullptr) {
-    static int8_t* luts[64] = {};
+    static std::atomic<int8_t*> luts[64]{};
+    static std::mutex mu;
     int dev = 0;
     (void)cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) dev = 0;
-    if (!luts[dev]) {
-        const auto& l = strata::q4lite::qtip_tables();
-        void* p = nullptr;
-        (void)cudaMalloc(&p, 256);
-        luts[dev] = static_cast<int8_t*>(p);
-        sy::queue_of(s).memcpy(luts[dev], l.lut, 256).wait();
+    int8_t* p_cur = luts[dev].load(std::memory_order_acquire);
+    if (!p_cur) {
+        std::lock_guard<std::mutex> lk(mu);
+        p_cur = luts[dev].load(std::memory_order_relaxed);
+        if (!p_cur) {
+            const auto& l = strata::q4lite::qtip_tables();
+            void* p = nullptr;
+            (void)cudaMalloc(&p, 256);
+            p_cur = static_cast<int8_t*>(p);
+            sy::queue_of(s).memcpy(p_cur, l.lut, 256).wait();
+            luts[dev].store(p_cur, std::memory_order_release);
+        }
     }
-    return luts[dev];
+    return p_cur;
 }
 
 inline void sy_kv_load_vec(const void* data, const uint16_t* sc, int slot, int nkv, int h, int hd, int kv_fmt, float* out) {

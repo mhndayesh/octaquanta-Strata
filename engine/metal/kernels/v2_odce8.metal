@@ -15,9 +15,9 @@ struct V2RopeArgs {
 
 inline float v2_rope_freq(int idx, int rope_dim, V2RopeArgs rp) {
     float inv_f = pow(rp.base, -float(2 * idx) / float(rope_dim));
-    if (rp.scale_kind == 1 && rp.factor > 1.0f) {
+    if (rp.scale_kind == 1 && rp.factor > 0.0f) {
         inv_f /= rp.factor;
-    } else if (rp.scale_kind == 2 && rp.factor > 1.0f && rp.orig_ctx > 0) {
+    } else if (rp.scale_kind == 2 && rp.factor > 0.0f && rp.orig_ctx > 0) {
         const float wavelen = 6.283185307179586f / inv_f;
         const float low_w = float(rp.orig_ctx) / rp.low_f;
         const float high_w = float(rp.orig_ctx) / rp.high_f;
@@ -454,7 +454,7 @@ kernel void v2_qk_norm_rope_kv_write(device float* q [[buffer(0)]],
     const int tok = int(gid.x);
     const int kind = int(gid.y);
     const int pos = d_pos[0] + tok;
-    const int slot = (ap.sw > 0) ? (pos % ap.kv_cap) : pos;
+    const int slot = (ap.kv_cap > 0) ? (pos % ap.kv_cap) : pos;
 
     if (kind < ap.nh) {
         const int h = kind;
@@ -526,7 +526,7 @@ kernel void v2_gqa_attn(device const float* q [[buffer(0)]],
     float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float m = -INFINITY, l = 0.0f;
     for (int p = start_p; p <= pos; ++p) {
-        const int slot = (ap.sw > 0) ? (p % ap.kv_cap) : p;
+        const int slot = (ap.kv_cap > 0) ? (p % ap.kv_cap) : p;
         float dot = 0.0f;
         for (int d = int(lane); d < ap.hd; d += 32) {
             dot = fma(qp[d], v2_kv_read(k_cache, k_scale, slot, ap.nkv, kvh, ap.hd, d, ap.kv_fmt), dot);
@@ -568,6 +568,62 @@ struct V2MlaParams {
     V2RopeArgs rp;
 };
 
+inline void v2_mla_write_seg(device uchar* cache, device ushort* sc, int kv_fmt,
+                           int pos, int seg, int D_tot, int seg_off, int seg_len,
+                           threadgroup const float* vec, uint lane) {
+    if (kv_fmt == 0) {
+        device half* dst = (device half*)cache + ulong(pos) * D_tot + seg_off;
+        for (int i = int(lane); i < seg_len; i += 32) dst[i] = half(vec[i]);
+    } else if (kv_fmt == 1) {
+        float am = 0.0f;
+        for (int i = int(lane); i < seg_len; i += 32) am = max(am, fabs(vec[i]));
+        am = simd_max(am);
+        const float s = am / 127.0f;
+        const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        if (lane == 0) sc[ulong(pos) * 2 + seg] = as_type<ushort>(half(s));
+        device char* dst = (device char*)cache + ulong(pos) * D_tot + seg_off;
+        for (int i = int(lane); i < seg_len; i += 32) {
+            dst[i] = char(clamp(int(rint(vec[i] * inv)), -127, 127));
+        }
+    } else {
+        const int nblk = seg_len >> 5;
+        const int blk_off = seg_off >> 5;
+        const int tot_blk = D_tot >> 5;
+        device uchar* base = cache + ulong(pos) * tot_blk * 18 + blk_off * 18;
+        for (int b = 0; b < nblk; ++b) {
+            const float v = vec[b * 32 + int(lane)];
+            const float am = simd_max(fabs(v));
+            const float s = am / 7.0f;
+            const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+            const int q = clamp(int(rint(v * inv)) + 8, 0, 15);
+            const int q_hi = simd_shuffle_down(q, 16);
+            device uchar* bp = base + b * 18;
+            if (lane == 0) *(device ushort*)bp = as_type<ushort>(half(s));
+            if (lane < 16) bp[2 + lane] = uchar(q | (q_hi << 4));
+        }
+    }
+}
+
+inline float v2_mla_read_elem(device const uchar* cache, device const ushort* sc,
+                              int kv_fmt, int pos, int D_tot, int R, int idx) {
+    if (kv_fmt == 0) {
+        return float(((device const half*)cache)[ulong(pos) * D_tot + idx]);
+    }
+    if (kv_fmt == 1) {
+        const int seg = (idx < R) ? 0 : 1;
+        const float s = float(as_type<half>(sc[ulong(pos) * 2 + seg]));
+        return float(((device const char*)cache)[ulong(pos) * D_tot + idx]) * s;
+    }
+    const int tot_blk = D_tot >> 5;
+    const int b = idx >> 5;
+    const int j = idx & 31;
+    device const uchar* bp = cache + (ulong(pos) * tot_blk + b) * 18;
+    const float s = float(as_type<half>(*(device const ushort*)bp));
+    const uchar byte = bp[2 + (j & 15)];
+    const int q = (j < 16) ? int(byte & 15u) : int(byte >> 4);
+    return float(q - 8) * s;
+}
+
 kernel void v2_mla_prep_write(device float* q [[buffer(0)]],
                               device const float* kv_a [[buffer(1)]],
                               device const float* kv_a_norm [[buffer(2)]],
@@ -582,29 +638,39 @@ kernel void v2_mla_prep_write(device float* q [[buffer(0)]],
     const int pos = d_pos[0] + tok;
     const int half_p = mp.P >> 1;
     if (kind < mp.nh) {
+        // Interleaved (NORM) RoPE on q_pe (matches v2_engine.cu)
         device float* qr = q + (ulong(tok) * mp.nh + kind) * (mp.nope + mp.P) + mp.nope;
         for (int i = int(lane); i < half_p; i += 32) {
             const float ang = float(pos) * v2_rope_freq(i, mp.P, mp.rp);
             const float cs = cos(ang), sn = sin(ang);
-            const float a = qr[i], b = qr[i + half_p];
-            qr[i] = a * cs - b * sn;
-            qr[i + half_p] = a * sn + b * cs;
+            const float x0 = qr[2 * i], x1 = qr[2 * i + 1];
+            qr[2 * i]     = x0 * cs - x1 * sn;
+            qr[2 * i + 1] = x1 * cs + x0 * sn;
         }
     } else {
         device const float* src = kv_a + ulong(tok) * (mp.R + mp.P);
         const int stride = mp.R + mp.P;
+        threadgroup float c_buf[1024];
+        threadgroup float p_buf[256];
         float ss = 0.0f;
-        for (int i = int(lane); i < mp.R; i += 32) ss = fma(src[i], src[i], ss);
+        for (int i = int(lane); i < mp.R; i += 32) {
+            const float v = src[i];
+            c_buf[i] = v;
+            ss = fma(v, v, ss);
+        }
         const float inv = rsqrt(simd_sum(ss) / float(mp.R) + mp.rms_eps);
-        device half* lc = (device half*)lat_cache + ulong(pos) * stride;
-        for (int i = int(lane); i < mp.R; i += 32) lc[i] = half(src[i] * inv * kv_a_norm[i]);
+        for (int i = int(lane); i < mp.R; i += 32) c_buf[i] = c_buf[i] * inv * kv_a_norm[i];
+        // Interleaved (NORM) RoPE on k_pe (matches v2_engine.cu)
         for (int i = int(lane); i < half_p; i += 32) {
             const float ang = float(pos) * v2_rope_freq(i, mp.P, mp.rp);
             const float cs = cos(ang), sn = sin(ang);
-            const float a = src[mp.R + i], b = src[mp.R + i + half_p];
-            lc[mp.R + i] = half(a * cs - b * sn);
-            lc[mp.R + i + half_p] = half(a * sn + b * cs);
+            const float x0 = src[mp.R + 2 * i], x1 = src[mp.R + 2 * i + 1];
+            p_buf[2 * i]     = x0 * cs - x1 * sn;
+            p_buf[2 * i + 1] = x1 * cs + x0 * sn;
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        v2_mla_write_seg(lat_cache, lat_scale, mp.kv_fmt, pos, 0, stride, 0, mp.R, c_buf, lane);
+        v2_mla_write_seg(lat_cache, lat_scale, mp.kv_fmt, pos, 1, stride, mp.R, mp.P, p_buf, lane);
     }
 }
 
@@ -627,10 +693,11 @@ kernel void v2_mla_q_absorb(device const float* q [[buffer(0)]],
 
 kernel void v2_mla_attend(device const float* q_abs [[buffer(0)]],
                           device const float* q [[buffer(1)]],
-                          device const half* lat_cache [[buffer(2)]],
-                          device float* o_lat [[buffer(3)]],
-                          device const int* d_pos [[buffer(4)]],
-                          constant V2MlaParams& mp [[buffer(5)]],
+                          device const uchar* lat_cache [[buffer(2)]],
+                          device const ushort* lat_scale [[buffer(3)]],
+                          device float* o_lat [[buffer(4)]],
+                          device const int* d_pos [[buffer(5)]],
+                          constant V2MlaParams& mp [[buffer(6)]],
                           uint gid [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
     const int th = int(gid);
@@ -643,16 +710,18 @@ kernel void v2_mla_attend(device const float* q_abs [[buffer(0)]],
     for (int r = int(lane); r < mp.R; r += 32) op[r] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     for (int p = 0; p <= pos; ++p) {
-        device const half* lp = lat_cache + ulong(p) * stride;
         float dot = 0.0f;
-        for (int r = int(lane); r < mp.R; r += 32) dot = fma(qap[r], float(lp[r]), dot);
-        for (int i = int(lane); i < mp.P; i += 32) dot = fma(qrp[i], float(lp[mp.R + i]), dot);
+        for (int r = int(lane); r < mp.R; r += 32)
+            dot = fma(qap[r], v2_mla_read_elem(lat_cache, lat_scale, mp.kv_fmt, p, stride, mp.R, r), dot);
+        for (int i = int(lane); i < mp.P; i += 32)
+            dot = fma(qrp[i], v2_mla_read_elem(lat_cache, lat_scale, mp.kv_fmt, p, stride, mp.R, mp.R + i), dot);
         const float score = simd_sum(dot) * mp.mla_scale;
         const float m_new = max(m, score);
-        const float alpha = exp(m - m_new);
+        const float alpha = (l > 0.0f) ? exp(m - m_new) : 0.0f;
         const float beta = exp(score - m_new);
         l = l * alpha + beta;
-        for (int r = int(lane); r < mp.R; r += 32) op[r] = op[r] * alpha + beta * float(lp[r]);
+        for (int r = int(lane); r < mp.R; r += 32)
+            op[r] = op[r] * alpha + beta * v2_mla_read_elem(lat_cache, lat_scale, mp.kv_fmt, p, stride, mp.R, r);
         m = m_new;
     }
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
@@ -687,28 +756,83 @@ kernel void v2_moe_topk_route(device const float* logits [[buffer(0)]],
                               constant int& has_bias [[buffer(6)]],
                               constant int& norm_prob [[buffer(7)]],
                               constant float& routed_scale [[buffer(8)]],
+                              constant int& router_type [[buffer(9)]],
+                              constant int& n_group [[buffer(10)]],
+                              constant int& topk_group [[buffer(11)]],
                               uint gid [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-    if (tid != 0) return;
+    if (tid != 0 || n_exp <= 0 || n_exp > 512) return;
     device const float* lg = logits + ulong(gid) * n_exp;
+    float probs[512];
+    float sel[512];
+    if (router_type == 1) {
+        // sigmoid_bias
+        for (int e = 0; e < n_exp; ++e) {
+            const float p = 1.0f / (1.0f + exp(-lg[e]));
+            probs[e] = p;
+            sel[e] = has_bias ? (p + bias[e]) : p;
+        }
+    } else {
+        // Numerically stable max-shifted softmax (prevents exp overflow / NaN)
+        float mx = -INFINITY;
+        for (int e = 0; e < n_exp; ++e) mx = max(mx, lg[e]);
+        float sum = 0.0f;
+        for (int e = 0; e < n_exp; ++e) {
+            const float ex = exp(lg[e] - mx);
+            probs[e] = ex;
+            sum += ex;
+        }
+        const float inv_s = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        for (int e = 0; e < n_exp; ++e) {
+            const float p = probs[e] * inv_s;
+            probs[e] = p;
+            sel[e] = has_bias ? (p + bias[e]) : p;
+        }
+    }
+    if (n_group > 1 && topk_group > 0 && topk_group < n_group && n_group <= 64 && (n_exp % n_group) == 0) {
+        const int epg = n_exp / n_group;
+        float gs[64];
+        for (int g = 0; g < n_group; ++g) {
+            float t1 = -INFINITY, t2 = -INFINITY;
+            const int base = g * epg;
+            for (int j = 0; j < epg; ++j) {
+                const float v = sel[base + j];
+                if (v > t1) { t2 = t1; t1 = v; }
+                else if (v > t2) { t2 = v; }
+            }
+            gs[g] = (router_type == 1 && epg > 1) ? (t1 + t2) : t1;
+        }
+        ulong keep_mask = 0;
+        for (int k = 0; k < topk_group; ++k) {
+            float bv = -INFINITY;
+            int bi = 0;
+            for (int g = 0; g < n_group; ++g) {
+                if ((keep_mask & (1ul << g)) == 0 && gs[g] > bv) { bv = gs[g]; bi = g; }
+            }
+            keep_mask |= (1ul << bi);
+        }
+        for (int g = 0; g < n_group; ++g) {
+            if ((keep_mask & (1ul << g)) == 0) {
+                const int base = g * epg;
+                for (int j = 0; j < epg; ++j) sel[base + j] = -INFINITY;
+            }
+        }
+    }
     float sum_w = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         int best_e = 0;
         float best_s = -INFINITY;
-        float best_r = 0.0f;
         for (int e = 0; e < n_exp; ++e) {
-            bool used = false;
-            for (int p = 0; p < k; ++p) if (topk_ids[ulong(gid) * top_k + p] == e) used = true;
-            if (used) continue;
-            const float r = lg[e];
-            const float s = has_bias ? (r + bias[e]) : r;
-            if (s > best_s) { best_s = s; best_e = e; best_r = r; }
+            const float s = sel[e];
+            if (s > best_s || (s == best_s && e < best_e)) { best_s = s; best_e = e; }
         }
         topk_ids[ulong(gid) * top_k + k] = best_e;
-        const float w = exp(best_r);
+        const float w = probs[best_e];
         topk_wts[ulong(gid) * top_k + k] = w;
         sum_w += w;
+        sel[best_e] = -INFINITY;
     }
-    const float inv = (norm_prob && sum_w > 0.0f) ? (routed_scale / sum_w) : routed_scale;
-    for (int k = 0; k < top_k; ++k) topk_wts[ulong(gid) * top_k + k] *= inv;
+    const float sc = (routed_scale > 0.0f) ? routed_scale : 1.0f;
+    const float norm = norm_prob ? (1.0f / max(sum_w, 6.103515625e-5f)) : 1.0f;
+    for (int k = 0; k < top_k; ++k) topk_wts[ulong(gid) * top_k + k] *= (norm * sc);
 }

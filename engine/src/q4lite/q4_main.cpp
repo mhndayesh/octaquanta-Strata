@@ -99,6 +99,8 @@ struct Opts {
     bool ep_gpu2_auto = false;
     bool kv_set = false;      // --kv explicitly passed by user
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
+    bool ctx_set = false;     // --max-ctx / --max-context given
+    bool verify = false;      // --verify: full SHA-256 verification of all .strata sections
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
@@ -173,7 +175,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
-        else if (a == "--max-context") o.max_ctx = std::atoi(next());
+        else if (a == "--max-context") { o.max_ctx = std::atoi(next()); o.ctx_set = true; }
         else if (a == "--gpu") o.device = std::atoi(next());
         else if (a == "--gpu2") o.gpu2 = std::atoi(next());
         else if (a == "--split-layer") o.split_layer = std::atoi(next());
@@ -240,7 +242,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
         else if (a == "--max-tokens") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
-        else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
+        else if (a == "--max-ctx") { o.max_ctx = std::atoi(next()); o.ctx_set = true; }
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0 | seal4 | seal2
             const std::string v = next();
@@ -252,6 +254,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
+        else if (a == "--verify") o.verify = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--qsa-lsa") o.qsa_lsa = true;
         else if (a == "--version") o.version = true;
@@ -434,7 +437,7 @@ int main(int argc, char** argv) {
         o.ids_csv = buf.str();
     }
 #if !defined(STRATA_USE_HIP)
-    if (!o.chunk_set) {
+    if (!o.info && !o.chunk_set) {
         // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
         // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
         size_t fr = 0, tot = 0;
@@ -460,7 +463,7 @@ int main(int argc, char** argv) {
 #else
     if (halo == 2 && !o.chunk_set && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) {
         o.max_tokens = 4096;
-    } else if (!o.chunk_set && !halo) {
+    } else if (!o.info && !o.chunk_set && !halo) {
         size_t fr = 0, tot = 0;
         if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0) {
             const double tot_gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
@@ -510,6 +513,9 @@ int main(int argc, char** argv) {
                 v2o.version = o.version;
                 v2o.embed_host = o.embed_host;
                 v2o.proto_out = serve_detail::g_out;
+                v2o.verify = o.verify;
+                v2o.chunk_set = o.chunk_set;
+                v2o.ctx_set = o.ctx_set;
                 return strata::v2::v2_run_cli(v2o);
             }
             v2_probe.close();
@@ -636,12 +642,30 @@ int main(int argc, char** argv) {
     }
 #endif
     if (o.info) {
+        if (o.verify) {
+            strata::artifact::StrataFileReader vr;
+            std::string verr;
+            if (!vr.open(o.model, verr) || !vr.verify_all_sections(verr)) {
+                std::fprintf(stderr, "sha256 verify FAILED: %s\n", verr.c_str());
+                return 1;
+            }
+            std::printf("sha256: all sections ok\n");
+        }
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
         std::printf("%s", describe_profile(f).c_str());
         std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)\n", kMaxChunk);
         return dok ? 0 : 1;
+    }
+    if (o.verify) {
+        strata::artifact::StrataFileReader vr;
+        std::string verr;
+        if (!vr.open(o.model, verr) || !vr.verify_all_sections(verr)) {
+            std::fprintf(stderr, "sha256 verify FAILED: %s\n", verr.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata-q4-lite: sha256: all sections ok\n");
     }
 
     // ---- staged load: the trunk, then the engine's own buffers (KV, state, scratch), then the experts into what is left of the card (the hottest ones in a VRAM pool,
