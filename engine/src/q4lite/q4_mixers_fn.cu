@@ -363,7 +363,7 @@ public:
                 // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
                 // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_) || opt.warm_df2_windows) {
+                if (bw::enabled(device_) || bw::mtp_tree_on(device_) || opt.warm_df2_windows) {
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
                     if (bw::enabled(device_)) {
                         if (max_ver_n_ >= 32) warm_ns.push_back(32);

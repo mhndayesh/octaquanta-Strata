@@ -30,7 +30,7 @@ struct BwVheadBitplane {
     int K = 0;
     uint64_t bytes = 0;
 
-    bool valid() const { return hi_nibbles != nullptr && ep_view != nullptr && (wire_s8k != nullptr || qp_view != nullptr) && K == 2048 && V > 0; }
+    bool valid() const { return hi_nibbles != nullptr && ep_view != nullptr && (wire_s8k != nullptr || qp_view != nullptr) && K > 0 && (K % 256) == 0 && V > 0; }
 };
 
 struct BwVheadScratch {
@@ -81,5 +81,14 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
 // exact S8_K dot, writing sorted descending top-16 logits & token ids to out_val[ndraft*16], out_tok[ndraft*16].
 void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x_rot, int ndraft,
                            float* out_val, int32_t* out_tok, cudaStream_t s);
+
+// Generalized K ((K % 256) == 0, N == 1) lossless Cauchy-Schwarz bit-plane S8_K lm_head argmax
+// (used by `.strata v2` Dense models such as Muse-Glimmer-1.5-30B with K=6656).
+bool bw_vhead_build_gen(BwVheadBitplane& bp, const uint8_t* wire_s8k, int V, int K,
+                        uint64_t keep_free, int device, std::string& err);
+bool bw_vhead_scratch_alloc_gen(BwVheadScratch& sc, int max_n, int V, int K, std::string& err);
+void bw_vhead_argmax_gen(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x,
+                         int* d_argmax, cudaStream_t s,
+                         float logit_scale = 1.0f, float softcap = 0.0f);
 
 }  // namespace strata::q4lite::gpu

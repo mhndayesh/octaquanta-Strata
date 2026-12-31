@@ -356,6 +356,7 @@ struct Q4Engine::Impl {
     std::function<bool(cudaStream_t, std::string&)> tree_post;
     std::map<uint64_t, cudaGraphExec_t> gtree;
     std::map<uint64_t, int> gtree_state;
+    gpu::BwTree16Dev owned_tree16;
     std::map<uint64_t, cudaGraphExec_t> gcond;
     int32_t* d_cond_out = nullptr;
     int32_t* d_cond_stops = nullptr;
@@ -691,9 +692,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.layer_dn_mask[il] = dm;
     }
 #if defined(STRATA_USE_HIP)
-    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1 (or STRATA_HALO_Q4=1 on Strix Halo, where one-stream graphs are on)
+    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1, DFlash2 verify-window graphs are needed, or STRATA_HALO_Q4=1 on Strix Halo
     if (const char* eg = std::getenv("STRATA_Q4_GRAPH")) I.graphs = eg[0] == '1';
-    else I.graphs = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+    else I.graphs = opt.warm_df2_windows || (I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true));
 #else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
 #endif
@@ -756,10 +757,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         const size_t q8_m = std::min<size_t>(M, 64);
         if (!dalloc(&I.xr_q8, q8_m * (D / 64), "bw xr_q8", err) || !dalloc(&I.act_q8, q8_m * c.top_k * (c.I_moe / 64), "bw act_q8", err)) return false;
     }
+#endif
     if (bw::vhead_on(opt.device)) {
         if (!gpu::bw_vhead_scratch_alloc(I.vhead_sc, 16, c.V, err)) return false;
     }
-#endif
     if (I.halo) {
         if (!dalloc(&I.d_fin, 8, "halo finite flag", err)) return false;
         // fast form: Q8_1 activations for the per-pair routed experts of 1..16 tokens (decode and verify windows); STRATA_HALO_Q4_ACTQ8=0 keeps them float
@@ -941,6 +942,7 @@ void Q4Engine::destroy() {
     for (auto& kv : I.gtree) if (kv.second) cudaGraphExecDestroy(kv.second);
     I.gtree.clear();
     I.gtree_state.clear();
+    I.owned_tree16.destroy();
     for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
     I.gcond.clear();
     if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
@@ -3572,6 +3574,12 @@ bool Q4Engine::spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_n
 }
 
 const float* Q4Engine::streams_dev() const { return stage1_ ? stage1_->streams_dev() : p_->h; }
+gpu::BwTree16Dev* Q4Engine::tree16_dev() {
+    if (!p_) return nullptr;
+    cudaSetDevice(opt.device);
+    if (!p_->owned_tree16.arena && !p_->owned_tree16.alloc()) return nullptr;
+    return &p_->owned_tree16;
+}
 cudaStream_t Q4Engine::stream() const { return stage1_ ? stage1_->stream() : p_->s; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
 bool Q4Engine::last_argmax_finite() const { return stage1_ ? stage1_->last_argmax_finite() : (!p_ || p_->h_fin == 0); }

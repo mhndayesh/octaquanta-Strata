@@ -9,6 +9,9 @@
 #include <vector>
 
 #include "v2_model.hpp"
+#if !defined(STRATA_USE_SYCL)
+#include "q4_vhead_bw.hpp"
+#endif
 
 namespace strata::v2 {
 
@@ -75,8 +78,11 @@ public:
     uint64_t kv_bytes() const { return kv_bytes_; }
     bool graph_active() const { return decode_graph_exec_ != nullptr; }
     cudaStream_t stream() const { return stream_; }
+    bool verify_window_greedy(const int* ids_host, int n, int* argmax_out, std::string& err);
+    void rewind_pos(int new_pos);
 
 private:
+    static constexpr int kMaxVerifyN = 8;
     bool forward_body_(const int* d_ids, int n, bool want_logits, bool want_argmax, bool use_dev_pos);
     void run_linear_(const V2Matrix& mat, const float* x_f32, const void* x_q8, const float* x_rot_f32,
                      int n, float* out_f32);
@@ -141,6 +147,11 @@ private:
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     bool graph_failed_ = false;
+
+#if !defined(STRATA_USE_SYCL)
+    strata::q4lite::gpu::BwVheadBitplane vhead_bp_;
+    strata::q4lite::gpu::BwVheadScratch vhead_sc_;
+#endif
 };
 
 // Standalone GQA attention step helper for unit tests (`Test Q`).

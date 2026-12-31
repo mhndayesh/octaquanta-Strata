@@ -467,14 +467,33 @@ int main(int argc, char** argv) {
         size_t fr = 0, tot = 0;
         if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0) {
             const double tot_gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+            static const bool adapt_chunk = [] {
+                const char* e = std::getenv("STRATA_Q4_ADAPTIVE_CHUNK");
+                return !(e && e[0] == '0');
+            }();
+            std::error_code cf_ec;
+            const uint64_t mf_b = o.model.empty() ? 0 : static_cast<uint64_t>(std::filesystem::file_size(o.model, cf_ec));
 #ifdef _WIN32
             if (!o.mtp.empty() && tot_gib <= 18.0) {
-                o.max_tokens = 512;
+                if (adapt_chunk && !cf_ec && mf_b > 0 && tot_gib >= 14.0 &&
+                    tot >= mf_b + (4800ULL << 20) && o.max_ctx <= 16384) {
+                    o.max_tokens = 1024;
+                } else {
+                    o.max_tokens = 512;
+                }
+            } else if (adapt_chunk && o.mtp.empty() && !cf_ec && mf_b > 0 && tot_gib >= 14.0 &&
+                       tot >= mf_b + (4500ULL << 20) && o.max_ctx <= 32768) {
+                o.max_tokens = 2048;
             } else {
                 o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
             }
 #else
-            o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
+            if (adapt_chunk && o.mtp.empty() && !cf_ec && mf_b > 0 && tot_gib >= 14.0 &&
+                tot >= mf_b + (4500ULL << 20) && o.max_ctx <= 32768) {
+                o.max_tokens = 2048;
+            } else {
+                o.max_tokens = tot_gib >= 14.0 ? 1024 : (tot_gib >= 10.0 ? 512 : 256);
+            }
 #endif
         }
     }
@@ -525,6 +544,43 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    static const bool df2_auto_env = [] {
+        const char* e = std::getenv("STRATA_Q4_DFLASH2_AUTO");
+        return !(e && e[0] == '0');
+    }();
+    if (df2_auto_env && o.dflash2.empty() && !o.model.empty() && !o.info &&
+        (o.draft_kind.empty() || o.draft_kind == "auto" || o.draft_kind == "dflash2")) {
+        std::error_code dir_ec;
+        const std::filesystem::path mp(o.model);
+        const std::filesystem::path mdir = mp.has_parent_path() ? mp.parent_path() : std::filesystem::path(".");
+        const std::string stem = mp.stem().string();
+        const std::filesystem::path cand1 = mdir / (stem + ".dflash2.strata");
+        const std::filesystem::path cand2 = mdir / (stem + "-dflash2.strata");
+        if (std::filesystem::is_regular_file(cand1, dir_ec)) {
+            o.dflash2 = cand1.string();
+        } else if (std::filesystem::is_regular_file(cand2, dir_ec)) {
+            o.dflash2 = cand2.string();
+        } else {
+            dir_ec.clear();
+            for (const auto& ent : std::filesystem::directory_iterator(mdir, dir_ec)) {
+                if (dir_ec || !ent.is_regular_file(dir_ec)) continue;
+                const auto p = ent.path();
+                if (p.extension() != ".strata") continue;
+                std::string fn = p.filename().string();
+                std::string low = fn;
+                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (low.find("dflash2") != std::string::npos || low.find("dflash") != std::string::npos) {
+                    if (std::filesystem::equivalent(p, mp, dir_ec)) continue;
+                    o.dflash2 = p.string();
+                    break;
+                }
+            }
+        }
+        if (!o.dflash2.empty()) {
+            std::fprintf(stderr, "strata-q4-lite: auto-detected DFlash2 companion: %s\n",
+                         std::filesystem::path(o.dflash2).filename().string().c_str());
+        }
+    }
     bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
     if (want_df2 && (!o.loop_file.empty() || o.loop_passes >= 2)) {
         std::fprintf(stderr, "q4lite: --loop: the DFlash2 drafter is off while the Loop runs\n");
@@ -622,6 +678,7 @@ int main(int argc, char** argv) {
             std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
         }
     }
+    uint64_t wddm_reserve_added_mb = 0;
 #ifdef _WIN32
     if (!o.info) {
         uint64_t wddm_tot = 0;
@@ -635,6 +692,7 @@ int main(int argc, char** argv) {
             }
             if (wddm_mb > 0) {
                 o.vram_reserve_mb += wddm_mb;
+                wddm_reserve_added_mb = wddm_mb;
                 std::fprintf(stderr, "strata-q4-lite: note: Windows WDDM VRAM headroom +%llu MiB (reserve now %llu MiB; override with --vram-reserve or STRATA_WIN_WDDM_RESERVE_MB=0)\n",
                              static_cast<unsigned long long>(wddm_mb), static_cast<unsigned long long>(o.vram_reserve_mb));
             }
@@ -900,7 +958,9 @@ int main(int argc, char** argv) {
         const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
         if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_odce8_hot_cache(plan.order, odce8_hot_cache_margin(reserve, freeb, false), err)) { std::fprintf(stderr, "odce8 hot cache: %s\n", err.c_str()); return 1; }
-        if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
+        const uint64_t vh_relax = std::min<uint64_t>(256ULL << 20, wddm_reserve_added_mb << 20);
+        const uint64_t vh_keep = (reserve > vh_relax) ? (reserve - vh_relax) : reserve;
+        if (!model.build_bw_vhead(vh_keep, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
         print_odce8_banner();
     }
@@ -1081,6 +1141,10 @@ int main(int argc, char** argv) {
         if (df2_ok && !o.draft_tap.empty()) df2.set_tap_style(o.draft_tap);
         if (df2_ok) df2_ok = df2.init(model, eng.stream(), err);
         if (df2_ok) df2_ok = df2_runner.init(eng, df2, err);
+        if (df2_ok && !eng.window_ok(eff_df2_tree_n)) {
+            df2_ok = false;
+            err = "verify-window graphs unavailable for tree_n=" + std::to_string(eff_df2_tree_n);
+        }
         if (!df2_ok) {
             std::fprintf(stderr, "strata-q4-lite: DFlash2 unavailable (%s); falling back to %s\n",
                          err.c_str(), use_mtp ? "MTP" : "plain decode");
@@ -1346,6 +1410,9 @@ int main(int argc, char** argv) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
                 if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            } else if ((o.df2_tree_n >= 4 || bw::tree16_on(o.device)) && !o.spec_eager) {
+                const int tn = (o.df2_tree_n >= 4) ? o.df2_tree_n : 16;
+                if (!spec_generate_tree16(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, tn, sout, st, err)) { std::fprintf(stderr, "tree16: %s\n", err.c_str()); return 1; }
             } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;
@@ -1358,6 +1425,7 @@ int main(int argc, char** argv) {
             std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round, launch %.1f ms/round), prefill+mtp %.2f s -> %s",
                         show_k, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
+            if (st.ext_rounds > 0) std::printf(" [ext=%ld rds %ld/%ld acc]", st.ext_rounds, st.ext_accepted, st.ext_drafted);
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
             for (int j = 0; j < show_k; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);

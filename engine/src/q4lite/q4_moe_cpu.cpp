@@ -15,7 +15,7 @@
 #include <thread>
 #include <vector>
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && (!defined(_MSC_VER) || (defined(__clang__) && !defined(Q4LITE_HAVE_SPEC_AVX2_TU)))
 #include <immintrin.h>
 #define Q4_SPECMOEOFF_HAVE_AVX2_TARGET 1
 #else
@@ -394,7 +394,7 @@ int spec_detect_threads() {
 }
 
 bool spec_avx2_supported() {
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET && !defined(_MSC_VER)
     static const bool ok = []() -> bool {
 #if defined(__SYCL_DEVICE_ONLY__)   // engine/sycl compiles this host-only file with -fsycl: the SPIR-V pass has no x86 CPU builtins
         return false;
@@ -404,7 +404,7 @@ bool spec_avx2_supported() {
 #endif
     }();
     return ok;
-#elif Q4_SPECMOEOFF_HAVE_AVX2_TU
+#elif (Q4_SPECMOEOFF_HAVE_AVX2_TARGET || Q4_SPECMOEOFF_HAVE_AVX2_TU) && defined(_MSC_VER)
     static const bool ok = []() -> bool {   // cpuid: AVX2, FMA, F16C and the OS saving the YMM state
         int r[4];
         __cpuidex(r, 0, 0);

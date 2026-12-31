@@ -661,6 +661,8 @@ struct Q4Mtp::Impl {
     gpu::BwMtpShortlistQ4 shortlist_q4;
     int shortlist_q4_rows = 0;
     gpu::BwVheadScratch vhead_sc;
+    float* tree_streams_buf = nullptr;
+    size_t tree_streams_elems = 0;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
     // experts
@@ -783,6 +785,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.c = f.cfg();
     I.device = device;
     I.halo = halo_q4_mode(device);
+    I.use_q8_trunk = bw::mtp_q8_on(device);
     I.mtp_bits = 32;
     if (const char* mb = std::getenv("STRATA_Q4_MTP_BITS")) {
         const int req = std::atoi(mb);
@@ -1075,6 +1078,7 @@ void Q4Mtp::destroy() {
     gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
     I.shortlist_q4_rows = 0;
     gpu::bw_vhead_scratch_free(I.vhead_sc);
+    if (I.tree_streams_buf) { cudaFree(I.tree_streams_buf); I.tree_streams_buf = nullptr; I.tree_streams_elems = 0; }
     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
     I.tail = 0;
     for (int& v : I.gstate_step) v = 0;
@@ -1218,7 +1222,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
                 gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
                 gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
             }
-        } else if (shortlist_q4.valid() && ((head_rows > 0 && head_rows == shortlist_q4_rows) || (head_rows == 0 && (shortlist_q4_rows == c.V || shortlist_q4.id_map != nullptr)))) {
+        } else if (shortlist_q4.valid() && ((head_rows > 0 && head_rows == shortlist_q4_rows) || ((head_rows == 0 || head_rows == 65536) && shortlist_q4.id_map != nullptr) || (head_rows == 0 && shortlist_q4_rows == c.V))) {
             // Blackwell GPU-quantized Q4_G64 draft head:
             //   - BPE-frequency + special-token shortlist (49,472 rows = ~51 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verify)
             //   - Or full 248,320 vocab (258 MiB) / explicit --mtp-vocab prefix shortlist.
@@ -1287,6 +1291,38 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     return okf;
 }
 
+const float* Q4Mtp::gather_tree_streams(const float* src_streams, const int32_t* win_slots, int keep, int n_nodes, cudaStream_t s, std::string& err) {
+    if (!src_streams || !win_slots || keep <= 0) return src_streams;
+    bool identity = true;
+    for (int j = 0; j < keep; ++j) {
+        if (win_slots[j] != j) { identity = false; break; }
+    }
+    if (identity) return src_streams;
+    Impl& I = *p_;
+    const size_t row_elems = static_cast<size_t>(I.c.hc) * static_cast<size_t>(I.c.D);
+    const size_t need_elems = static_cast<size_t>(std::max(16, keep)) * row_elems;
+    if (!I.tree_streams_buf || I.tree_streams_elems < need_elems) {
+        if (I.tree_streams_buf) { cudaFree(I.tree_streams_buf); I.tree_streams_buf = nullptr; I.tree_streams_elems = 0; }
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.tree_streams_buf), need_elems * sizeof(float)), "MTP tree_streams_buf", err)) return nullptr;
+        I.tree_streams_elems = need_elems;
+    }
+    const size_t row_bytes = row_elems * sizeof(float);
+    for (int j = 0; j < keep; ++j) {
+        const int sl = win_slots[j];
+        if (sl < 0 || sl >= n_nodes) {
+            err = "tree16: invalid winning slot " + std::to_string(sl);
+            return nullptr;
+        }
+        if (!cu_ok(cudaMemcpyAsync(I.tree_streams_buf + static_cast<size_t>(j) * row_elems,
+                                   src_streams + static_cast<size_t>(sl) * row_elems,
+                                   row_bytes, cudaMemcpyDeviceToDevice, s),
+                   "MTP tree_streams gather", err)) {
+            return nullptr;
+        }
+    }
+    return I.tree_streams_buf;
+}
+
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 
@@ -1294,6 +1330,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
+    if (bw::mtp_q8_on(device) && !use_screen && tgt && tgt->head.code == 8 && (tgt->head.p || (tgt->head.qp && tgt->head.ep))) {
+        return;
+    }
     const bool allow_env = [&] { const char* e = std::getenv("STRATA_Q4_MTP_HEAD_Q4"); return e ? (e[0] == '1') : (tgt && tgt->odce8_rht); }();
     const bool want = allow_env || (halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true));
     if (!want || !tgt || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
@@ -1410,8 +1449,8 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
     //     = 49,472 rows (~51.4 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verification against full 248K target!).
     //   - Override STRATA_BW_Q4_MTP_BPE=0: full 248,320 vocab (~258 MiB, 3.6x faster than S8_K).
     //   - Explicit --mtp-vocab N: prefix N rows.
-    if (bw::mtp_q8_on(I.device) && !I.use_screen && I.tgt && I.tgt->head.p && I.tgt->head.code == 8) {
-        const bool use_bpe = (I.head_rows == 0) && bw::mtp_bpe_on(I.device) && (I.c.V == 248320);
+    if (bw::mtp_q8_on(I.device) && !I.use_screen && I.tgt && (I.tgt->head.p || (I.tgt->head.qp && I.tgt->head.ep)) && I.tgt->head.code == 8) {
+        const bool use_bpe = (I.head_rows == 0 || I.head_rows == 65536) && bw::mtp_bpe_on(I.device) && (I.c.V == 248320);
         const int want_rows = use_bpe ? (49152 + 40 + 280) : ((I.head_rows > 0 && I.head_rows < I.c.V) ? I.head_rows : I.c.V);
         if (I.shortlist_q4_rows != want_rows || ((I.shortlist_q4.id_map != nullptr) != use_bpe)) {
             size_t freeb = 0, totalb = 0;
@@ -1428,10 +1467,20 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
                     for (int id = 248040; id < 248320; ++id) id_vec.push_back(id);
                 }
                 const int32_t* id_ptr = use_bpe ? id_vec.data() : nullptr;
-                if (gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr)) {
+                const bool built = I.tgt->head.p
+                    ? gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr)
+                    : gpu::bw_mtp_build_shortlist_q4_packed(I.tgt->head.qp, I.tgt->head.ep, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr);
+                if (built) {
                     I.shortlist_q4_rows = want_rows;
                     cudaStreamSynchronize(I.s);
+                    std::fprintf(stderr, "q4lite bw: MTP Q4_G64 shortlist active (%d rows, %.1f MiB, bpe=%d)\n",
+                                 want_rows, need / 1048576.0, use_bpe ? 1 : 0);
+                } else {
+                    std::fprintf(stderr, "q4lite bw: MTP Q4_G64 shortlist build failed: %s\n", serr.c_str());
                 }
+            } else {
+                std::fprintf(stderr, "q4lite bw: MTP Q4_G64 shortlist skipped (need %.1f + %.1f MiB > free %.1f MiB)\n",
+                             need / 1048576.0, headroom / 1048576.0, freeb / 1048576.0);
             }
         }
     }
@@ -1694,7 +1743,11 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
-    if (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false)) {
+    static const bool suffix_on = [] {
+        const char* ev = std::getenv("STRATA_Q4_SUFFIX");
+        return !(ev && ev[0] == '0');
+    }();
+    if (suffix_on || (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false))) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
         halo_pld_.reset(new strata::spec::SuffixDrafter(3, 64, cap));
     }
@@ -1781,7 +1834,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (gpu_suf_on && gpu_suf.init(eng_.opt.max_ctx, eng_.stream())) {
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
     }
-    const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
+    const bool halo_pld_on = !host_src && !sampled && halo_pld_ != nullptr;
     const bool dyn_k_on = !host_src && lk_.mtp_tau <= 0.0f && specmoeoff::dyn_draft_k_on() &&
                           (eng_.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && K >= 2;
     specmoeoff::DynDraftKController dyn_k(/*is_block_drafter=*/false);
@@ -2026,6 +2079,203 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 }
 
 // ------------------------------------------------------------------------------------------------ CLI loops
+bool spec_generate_tree16(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, int tree_n, std::vector<int>& out, SpecStats& st, std::string& err) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const int eff_N = std::max(4, std::min(16, tree_n));
+    const int eff_K = std::max(1, std::min(7, K));
+    if (P < 1 || gen < 1) { err = "tree16: P >= 1 and gen >= 1"; return false; }
+    if (!eng.window_ok(eff_N)) {
+        return spec_generate_greedy(eng, mtp, prompt, P, gen, eff_K, out, st, err, true);
+    }
+    st = SpecStats();
+    st.K = eff_K;
+    out.clear();
+    eng.reset();
+    mtp.reset();
+
+    const int maxt = eng.opt.max_tokens;
+    int cur = -1, am0[16] = {};
+    SpecDecoder dec(eng, mtp, eff_K);
+    for (int done = 0; done < P;) {
+        const int n = std::min(maxt, P - done);
+        const bool last = (done + n == P);
+        if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
+        if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am0 : nullptr)) return false;
+        if (last) {
+            cur = am0[0];
+            if (!dec.start(prompt + done, n, done, cur, err)) return false;
+        } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
+            return false;
+        }
+        done += n;
+    }
+
+    gpu::BwTree16Dev* tr_ptr = eng.tree16_dev();
+    if (!tr_ptr) {
+        return spec_generate_greedy(eng, mtp, prompt, P, gen, eff_K, out, st, err, true);
+    }
+    gpu::BwTree16Dev& tr = *tr_ptr;
+
+    const size_t suf_cap = static_cast<size_t>(std::max(eng.opt.max_ctx, 8192)) + 4096;
+    strata::spec::SuffixDrafter suf(3, 64, suf_cap);
+    suf.append(reinterpret_cast<const int32_t*>(prompt), static_cast<size_t>(P));
+
+    const auto t_start = clk::now();
+    std::vector<int> seq(prompt, prompt + P);
+    seq.push_back(cur);
+    out.push_back(cur);
+    suf.append(reinterpret_cast<const int32_t*>(&cur), 1);
+    int made = 1;
+
+    while (made < gen) {
+        const int room = std::min(std::min(eff_N, gen - made), eng.opt.max_ctx - eng.pos());
+        if (room < 4 || !eng.window_ok(room)) break;
+
+        const auto tr0 = clk::now();
+        int32_t h_tok[16] = {};
+        int32_t h_par[16] = {};
+        h_tok[0] = cur;
+        h_par[0] = -1;
+        int n_nodes = 1;
+        // Branch 1: primary MTP chain (slots 1..eff_K)
+        const int mtp_len = std::min(eff_K, room - n_nodes);
+        for (int j = 0; j < mtp_len; ++j) {
+            h_tok[n_nodes] = dec.draft_tok(j);
+            h_par[n_nodes] = (j == 0) ? 0 : (n_nodes - 1);
+            ++n_nodes;
+        }
+        // Branch 2: Suffix-Copy branch from current anchor (slot 0)
+        int32_t suf_draft[16] = {};
+        const int suf_max = room - n_nodes;
+        const int suf_nd = (suf_max > 0) ? suf.propose(suf_max, suf_draft) : 0;
+        if (suf_nd > 0) {
+            const int base = n_nodes;
+            for (int j = 0; j < suf_nd && n_nodes < room; ++j) {
+                h_tok[n_nodes] = suf_draft[j];
+                h_par[n_nodes] = (j == 0) ? 0 : (base + j - 1);
+                ++n_nodes;
+            }
+        }
+        // Branch 3: optional suffix continuation grafted after the MTP chain tail
+        if (n_nodes < room && mtp_len > 0) {
+            int32_t mtp_seq[8] = {};
+            for (int j = 0; j < mtp_len; ++j) mtp_seq[j] = h_tok[1 + j];
+            int32_t graft[16] = {};
+            const int graft_req = std::min(16, room - n_nodes);
+            const int ng = (graft_req > 0) ? suf.propose_after(mtp_seq, mtp_len, graft_req, graft) : 0;
+            int par = mtp_len;
+            for (int j = 0; j < ng && n_nodes < room; ++j) {
+                h_tok[n_nodes] = graft[j];
+                h_par[n_nodes] = par;
+                par = n_nodes;
+                ++n_nodes;
+            }
+        }
+        // Fallback if no suffix match: just run normal MTP linear chain to stay fast
+        if (n_nodes <= 1 + mtp_len) {
+            int win_lin[16] = {};
+            win_lin[0] = cur;
+            for (int j = 0; j < mtp_len; ++j) win_lin[1 + j] = h_tok[1 + j];
+            const int wl = 1 + mtp_len;
+            int rep[40] = {};
+            if (!eng.spec_launch(win_lin, wl, err)) return false;
+            if (!mtp.spec_enqueue_wait(eng.spec_dev(), wl, rep, err)) return false;
+            const int keep = rep[0];
+            if (keep < 1 || keep > wl) { err = "tree16: bad keep"; return false; }
+            eng.spec_finish(keep);
+            for (int j = 1; j < keep && made < gen; ++j) {
+                out.push_back(win_lin[j]);
+                seq.push_back(win_lin[j]);
+                suf.append(reinterpret_cast<const int32_t*>(&win_lin[j]), 1);
+                ++made;
+            }
+            cur = rep[keep];
+            if (made < gen) {
+                out.push_back(cur);
+                seq.push_back(cur);
+                suf.append(reinterpret_cast<const int32_t*>(&cur), 1);
+                ++made;
+            }
+            for (int j = 0; j < eff_K; ++j) dec.set_draft_tok(j, rep[17 + j]);
+            for (int j = 0; j < mtp_len && j < keep; ++j) st.tried[j]++;
+            for (int j = 0; j < mtp_len && j + 1 < keep; ++j) st.accepted[j]++;
+            ++st.rounds;
+            st.tokens += keep;
+            st.width_sum += wl;
+            st.verify_ms += ms(tr0, clk::now());
+            continue;
+        }
+        // Pad to nearest warmed tree width if needed (keep valid parent pointers)
+        while (!eng.window_ok(n_nodes) && n_nodes > 1 + mtp_len) --n_nodes;
+        if (!eng.window_ok(n_nodes)) break;
+
+        gpu::bw_tree16_upload_host(tr, h_tok, h_par, n_nodes, eng.stream());
+        if (!eng.spec_launch_tree(tr, n_nodes, h_tok, h_par, nullptr, err, 0)) return false;
+        int32_t h_keep = 1;
+        int32_t h_acc[16] = {};
+        int32_t h_win_slots[16] = {};
+        if (cudaMemcpyAsync(&h_keep, tr.d_keep, sizeof(int32_t), cudaMemcpyDeviceToHost, eng.stream()) != cudaSuccess ||
+            cudaMemcpyAsync(h_acc, tr.d_accepted_toks, static_cast<size_t>(n_nodes) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng.stream()) != cudaSuccess ||
+            cudaMemcpyAsync(h_win_slots, tr.d_win_slots, static_cast<size_t>(n_nodes) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng.stream()) != cudaSuccess ||
+            cudaStreamSynchronize(eng.stream()) != cudaSuccess) {
+            err = "tree16: D2H failed";
+            return false;
+        }
+        const int keep = std::max(1, std::min(n_nodes, static_cast<int>(h_keep)));
+        int32_t fed[16] = {};
+        fed[0] = cur;
+        for (int j = 1; j < keep; ++j) fed[j] = h_acc[j - 1];
+        eng.spec_tree_finish(keep, fed);
+
+        int emitted_now = 0;
+        for (int j = 0; j < keep && made < gen; ++j) {
+            out.push_back(h_acc[j]);
+            seq.push_back(h_acc[j]);
+            suf.append(reinterpret_cast<const int32_t*>(&h_acc[j]), 1);
+            ++made;
+            ++emitted_now;
+        }
+        cur = h_acc[keep - 1];
+        if (made < gen) {
+            int d1 = 0;
+            const int pos0 = eng.pos() - keep;
+            const float* step_R = mtp.gather_tree_streams(eng.streams_dev(), h_win_slots, keep, n_nodes, eng.stream(), err);
+            if (!step_R) return false;
+            if (!mtp.step(step_R, h_acc, keep, pos0, &d1, err)) return false;
+            dec.set_draft_tok(0, d1);
+            if (eff_K > 1) {
+                int dr_tmp[8] = {};
+                if (!mtp.spec_prime(eng.pos(), d1, dr_tmp, err)) return false;
+                for (int j = 0; j < eff_K; ++j) dec.set_draft_tok(j, dr_tmp[j]);
+            }
+        }
+        int mtp_acc = 0;
+        while (mtp_acc < mtp_len && (mtp_acc + 1) < keep && h_win_slots[mtp_acc + 1] == (mtp_acc + 1)) ++mtp_acc;
+        for (int j = 0; j < mtp_acc; ++j) { st.tried[j]++; st.accepted[j]++; }
+        if (mtp_acc < mtp_len) st.tried[mtp_acc]++;
+        ++st.rounds;
+        st.tokens += keep;
+        st.width_sum += n_nodes;
+        st.ext_rounds += 1;
+        st.ext_drafted += (n_nodes - 1);
+        st.ext_accepted += (keep - 1);
+        st.verify_ms += ms(tr0, clk::now());
+        (void)emitted_now;
+    }
+    while (made < gen) {
+        int nxt = -1;
+        if (eng.pos() + 1 > eng.opt.max_ctx) { err = "tree16: context full"; return false; }
+        if (!eng.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) return false;
+        seq.push_back(nxt);
+        out.push_back(nxt);
+        ++made;
+    }
+    st.emitted = static_cast<long>(out.size());
+    st.total_ms = ms(t_start, clk::now());
+    return true;
+}
+
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

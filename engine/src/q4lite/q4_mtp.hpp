@@ -60,6 +60,7 @@ public:
     // pos0 + i + 1; row i sits at position pos0 + i.  Writes the KV of those positions.  When next_tok != nullptr the head runs on the LAST row and *next_tok is
     // its greedy token (blocking).  The streams of the rows stay available in last_streams() until the next call.
     bool step(const float* d_R, const int* toks, int n, int pos0, int* next_tok, std::string& err);
+    const float* gather_tree_streams(const float* src_streams, const int32_t* win_slots, int keep, int n_nodes, cudaStream_t s, std::string& err);
     const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
     const float* last_stream() const;   // the last row of streams(): the input of the next draft step
 
@@ -90,6 +91,7 @@ private:
 // verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
 // graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
+bool spec_generate_tree16(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, int tree_n, std::vector<int>& out, SpecStats& st, std::string& err);
 
 
 // Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
@@ -130,6 +132,8 @@ public:
     bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                 const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     int drafter_pos() const { return mtp_pos_; }
+    int draft_tok(int j) const { return (j >= 0 && j < 8) ? dr_[j] : 0; }
+    void set_draft_tok(int j, int tok) { if (j >= 0 && j < 8) dr_[j] = tok; }
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
     const LookupCfg& lookup() const { return lk_; }

@@ -10,7 +10,7 @@
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/dflash2.hpp"
 
-#if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
+#if !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
 #endif
 #include <cuda_fp16.h>
@@ -27,7 +27,6 @@
 #include <stdexcept>
 #include <unordered_set>
 
-#if !defined(STRATA_USE_HIP)
 namespace strata::q4lite {
 namespace {
 
@@ -36,7 +35,7 @@ namespace L = strata::ling32::gpu;
 
 constexpr int kHd = 128;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t df2_f2bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
     uint32_t u;
@@ -84,7 +83,7 @@ k_q4_df2_attn_part_gqa(const float* __restrict__ q,
         return;
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int AS16 = 136;
     constexpr int VS16 = 40;
     __shared__ __align__(16) uint16_t Qs[32 * AS16];
@@ -517,8 +516,7 @@ __global__ void k_q4_df2_extract_alt2(const int32_t* __restrict__ toptok0,
 // are bitwise identical to strata::kernels::df2_select, while alt_tok/alt_prob feed hybrid confidence-fork trees).
 __device__ __forceinline__ float q4_df2_q4row_at(const uint8_t* row, int idx) {
     const uint8_t* b = row + (idx >> 5) * 18;
-    uint16_t dh;
-    std::memcpy(&dh, b, 2);
+    const uint16_t dh = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1]) << 8);
     const float d = __half2float(__ushort_as_half(dh));
     const int k = idx & 31;
     const uint8_t byte = b[2 + (k & 15)];
@@ -686,6 +684,7 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
         err = "q4_dflash2: cudaSetDevice failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP)
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, k_q4_df2_attn_part_gqa) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -693,6 +692,14 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
+#else
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(k_q4_df2_attn_part_gqa)) != hipSuccess) {
+        (void)hipGetLastError();
+        err = "q4_dflash2: this strata-q4-lite binary has no compiled HIP image for " + std::string(dp.gcnArchName);
+        return false;
+    }
+#endif
 
     std::FILE* f = std::fopen(pack_path.c_str(), "rb");
     if (!f) { err = "q4_dflash2: cannot open " + pack_path; return false; }
@@ -1815,41 +1822,3 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
 }
 
 }  // namespace strata::q4lite
-
-#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only; --draft-model fails at load with a message
-namespace strata::q4lite {
-
-static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
-
-bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2::set_tap_style(const std::string&) {}
-bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2::destroy() {}
-void Q4Dflash2::reset(cudaStream_t) {}
-bool Q4Dflash2::ingest_taps(const float*, int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2::draft_initial(int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2::record_round_dev(const float*, const int32_t*, const int32_t*, const int32_t*, int, cudaStream_t, std::string& err) {
-    err = kDf2HipMsg;
-    return false;
-}
-std::vector<int> Q4Dflash2::capture_layers(int) const { return {}; }
-std::string Q4Dflash2::report() const { return kDf2HipMsg; }
-
-bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2Runner::destroy() {}
-bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
-                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
-    if (out_need_plain) *out_need_plain = false;
-    err = kDf2HipMsg;
-    return false;
-}
-bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
-                                     const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
-    out_need_plain = false;
-    err = kDf2HipMsg;
-    return false;
-}
-
-}  // namespace strata::q4lite
-#endif  // STRATA_USE_HIP

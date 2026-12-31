@@ -4,7 +4,11 @@
 #include "q4_bw.hpp"
 #include "q4_tier.hpp"
 
+#if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
+#else
+#include <hip/hip_fp16.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +16,6 @@
 
 namespace strata::q4lite::gpu {
 
-#if !defined(STRATA_USE_HIP)
 namespace {
 
 constexpr int kK = 2048;
@@ -188,21 +191,23 @@ __global__ void __launch_bounds__(128) k_bp_stage1(
 
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                if (NT > 4 && t >= nv) break;
-                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * kK + sb * 256 + elem_off);
-                const float4 xa = xp[0], xb = xp[1];
-                const float s = h[0] * xa.x + h[1] * xa.y + h[2] * xa.z + h[3] * xa.w
-                              + h[4] * xb.x + h[5] * xb.y + h[6] * xb.z + h[7] * xb.w;
-                u_acc[t] = fmaf(16.0f * sc, s, u_acc[t]);
+                if (NT <= 4 || t < nv) {
+                    const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * kK + sb * 256 + elem_off);
+                    const float4 xa = xp[0], xb = xp[1];
+                    const float s = h[0] * xa.x + h[1] * xa.y + h[2] * xa.z + h[3] * xa.w
+                                  + h[4] * xb.x + h[5] * xb.y + h[6] * xb.z + h[7] * xb.w;
+                    u_acc[t] = fmaf(16.0f * sc, s, u_acc[t]);
+                }
             }
             if ((lane & 7) == 0) {
                 const float asc = fabsf(sc);
                 const bool pos_sc = (sc >= 0.0f);
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    if (NT > 4 && t >= nv) break;
-                    err_hi[t] = fmaf(asc, pos_sc ? s_ppos[t][g] : s_pneg[t][g], err_hi[t]);
-                    err_lo[t] = fmaf(asc, pos_sc ? s_pneg[t][g] : s_ppos[t][g], err_lo[t]);
+                    if (NT <= 4 || t < nv) {
+                        err_hi[t] = fmaf(asc, pos_sc ? s_ppos[t][g] : s_pneg[t][g], err_hi[t]);
+                        err_lo[t] = fmaf(asc, pos_sc ? s_pneg[t][g] : s_ppos[t][g], err_lo[t]);
+                    }
                 }
             }
         }
@@ -216,24 +221,25 @@ __global__ void __launch_bounds__(128) k_bp_stage1(
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        if (NT > 4 && t >= nv) break;
+        if (NT <= 4 || t < nv) {
 #pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) {
-            u_acc[t] += __shfl_xor_sync(0xFFFFFFFFu, u_acc[t], o);
-            err_hi[t] += __shfl_xor_sync(0xFFFFFFFFu, err_hi[t], o);
-            err_lo[t] += __shfl_xor_sync(0xFFFFFFFFu, err_lo[t], o);
-        }
-        if (lane == 0) {
-            if (row < V) {
-                const float u = u_acc[t];
-                const float ub = u + err_hi[t];
-                const float lb = u - err_lo[t];
-                ub_out[static_cast<size_t>(t) * V + row] = ub;
-                s_blk_u[warp][t] = u;
-                s_blk_lb[warp][t] = lb;
-            } else {
-                s_blk_u[warp][t] = -3.0e38f;
-                s_blk_lb[warp][t] = -3.0e38f;
+            for (int o = 16; o >= 1; o >>= 1) {
+                u_acc[t] += __shfl_xor_sync(0xFFFFFFFFu, u_acc[t], o);
+                err_hi[t] += __shfl_xor_sync(0xFFFFFFFFu, err_hi[t], o);
+                err_lo[t] += __shfl_xor_sync(0xFFFFFFFFu, err_lo[t], o);
+            }
+            if (lane == 0) {
+                if (row < V) {
+                    const float u = u_acc[t];
+                    const float ub = u + err_hi[t];
+                    const float lb = u - err_lo[t];
+                    ub_out[static_cast<size_t>(t) * V + row] = ub;
+                    s_blk_u[warp][t] = u;
+                    s_blk_lb[warp][t] = lb;
+                } else {
+                    s_blk_u[warp][t] = -3.0e38f;
+                    s_blk_lb[warp][t] = -3.0e38f;
+                }
             }
         }
     }
@@ -302,8 +308,8 @@ __device__ __forceinline__ float exact_s8_half_dot(
             uint32_t ww[2];
             if (a & 2) {
                 const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
-                ww[0] = __funnelshift_r(w0, w1, 16);
-                ww[1] = __funnelshift_r(w1, w2, 16);
+                ww[0] = (w0 >> 16) | (w1 << 16);
+                ww[1] = (w1 >> 16) | (w2 << 16);
             } else {
                 ww[0] = wp[0];
                 ww[1] = wp[1];
@@ -364,7 +370,7 @@ __global__ void __launch_bounds__(256) k_bp_filter(
     const int r = blockIdx.x * 256 + threadIdx.x;
     const float th = thresh[tok];
     const bool keep = (r < V) && (ub[static_cast<size_t>(tok) * V + r] >= th);
-    const unsigned int mask = __ballot_sync(0xFFFFFFFFu, keep);
+    const uint32_t mask = static_cast<uint32_t>(__ballot_sync(0xFFFFFFFFu, keep));
     if (mask == 0u) return;
     const int lane = threadIdx.x & 31;
     const int n_warp = __popc(mask);
@@ -487,6 +493,331 @@ void launch_bp_stage1(const BwVheadBitplane& bp, BwVheadScratch& sc, const float
                                          sc.ub, sc.seed_pack, sc.max_lb);
 }
 
+// =====================================================================================================================
+// Generalized K ((K % 256) == 0, N == 1) Bit-Plane S8_K lm_head Verifier (`.strata v2`, e.g. Muse 1.5 K=6656)
+// =====================================================================================================================
+__global__ void __launch_bounds__(256) k_pack_s8k_bitplane_gen(
+    const uint8_t* __restrict__ wire_s8k,
+    int V, int K,
+    uint8_t* __restrict__ hi_out,
+    float* __restrict__ ep_out) {
+    const int row = blockIdx.x;
+    if (row >= V) return;
+    const int nsb = K >> 8;
+    const int ng = K >> 6;
+    const int hi_stride = K >> 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g_in_sb = lane >> 3;
+    const int idx0 = g_in_sb * 64 + (lane & 7) * 8;
+    for (int sb = warp; sb < nsb; sb += 8) {
+        const uint8_t* sbp = wire_s8k + (static_cast<size_t>(row) * nsb + sb) * kSbBytes;
+        if (ep_out && (lane & 7) == 0) {
+            const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+            ep_out[static_cast<size_t>(row) * ng + sb * 4 + g_in_sb] = Dh * (static_cast<float>(sbp[2 + g_in_sb]) / 255.0f);
+        }
+        const int8_t* qs = reinterpret_cast<const int8_t*>(sbp + 6 + idx0);
+        uint8_t* dst = hi_out + static_cast<size_t>(row) * hi_stride + sb * 128 + (idx0 >> 1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int h0 = (static_cast<int>(qs[2 * i + 0]) >> 4) + 8;
+            const int h1 = (static_cast<int>(qs[2 * i + 1]) >> 4) + 8;
+            dst[i] = static_cast<uint8_t>((h0 & 0x0F) | ((h1 & 0x0F) << 4));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_bp_prep_gen(
+    const float* __restrict__ x, int V, int K,
+    float* __restrict__ p_pos, float* __restrict__ p_neg,
+    unsigned long long* __restrict__ seed_pack,
+    unsigned int* __restrict__ max_lb,
+    int* __restrict__ surv_cnt,
+    unsigned int* __restrict__ part_ctr) {
+    const int ng = K >> 6;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int g = warp; g < ng; g += 8) {
+        const float2 v = *reinterpret_cast<const float2*>(x + g * 64 + lane * 2);
+        float sp = (v.x > 0.0f ? v.x : 0.0f) + (v.y > 0.0f ? v.y : 0.0f);
+        float sn = (v.x < 0.0f ? -v.x : 0.0f) + (v.y < 0.0f ? -v.y : 0.0f);
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            sp += __shfl_xor_sync(0xFFFFFFFFu, sp, o);
+            sn += __shfl_xor_sync(0xFFFFFFFFu, sn, o);
+        }
+        if (lane == 0) {
+            p_pos[g] = 15.0f * sp;
+            p_neg[g] = 15.0f * sn;
+        }
+    }
+    if (threadIdx.x == 0) {
+        seed_pack[0] = (static_cast<unsigned long long>(float_to_ordered_u32(-3.0e38f)) << 32) |
+                       static_cast<unsigned long long>(static_cast<uint32_t>(V - 1));
+        max_lb[0] = float_to_ordered_u32(-3.0e38f);
+        surv_cnt[0] = 0;
+        part_ctr[0] = 0u;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_bp_stage1_gen(
+    const uint8_t* __restrict__ hi_nibbles,
+    const float* __restrict__ ep,
+    const float* __restrict__ x,
+    const float* __restrict__ p_pos,
+    const float* __restrict__ p_neg,
+    int V, int K,
+    float* __restrict__ ub_out,
+    unsigned long long* __restrict__ seed_pack,
+    unsigned int* __restrict__ max_lb) {
+    extern __shared__ float smem[];
+    const int nsb = K >> 8;
+    const int ng = K >> 6;
+    const int hi_stride = K >> 1;
+    float* s_ppos = smem;
+    float* s_pneg = smem + ng;
+    for (int i = threadIdx.x; i < ng; i += 128) {
+        s_ppos[i] = p_pos[i];
+        s_pneg[i] = p_neg[i];
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+
+    float u_acc = 0.0f;
+    float err_hi = 0.0f;
+    float err_lo = 0.0f;
+
+    if (row < V) {
+        const uint8_t* hr = hi_nibbles + static_cast<size_t>(row) * hi_stride;
+        const float* er = ep + static_cast<size_t>(row) * ng;
+        const int g_in_sb = lane >> 3;
+        const int sub_off = (lane & 7) * 4;
+        const int elem_off = g_in_sb * 64 + (lane & 7) * 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const int g = sb * 4 + g_in_sb;
+            const float sc = er[g];
+            const uint32_t pk = *reinterpret_cast<const uint32_t*>(hr + sb * 128 + g_in_sb * 32 + sub_off);
+            const float4* xp = reinterpret_cast<const float4*>(x + sb * 256 + elem_off);
+            const float4 xa = xp[0], xb = xp[1];
+            float s = 0.0f;
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t byte = (pk >> (8 * b)) & 0xFFu;
+                s += static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * xs[2 * b + 0];
+                s += static_cast<float>(static_cast<int>((byte >> 4) & 0x0Fu) - 8) * xs[2 * b + 1];
+            }
+            u_acc = fmaf(16.0f * sc, s, u_acc);
+            if ((lane & 7) == 0) {
+                const float asc = fabsf(sc);
+                const bool pos_sc = (sc >= 0.0f);
+                err_hi = fmaf(asc, pos_sc ? s_ppos[g] : s_pneg[g], err_hi);
+                err_lo = fmaf(asc, pos_sc ? s_pneg[g] : s_ppos[g], err_lo);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        u_acc += __shfl_xor_sync(0xFFFFFFFFu, u_acc, o);
+        err_hi += __shfl_xor_sync(0xFFFFFFFFu, err_hi, o);
+        err_lo += __shfl_xor_sync(0xFFFFFFFFu, err_lo, o);
+    }
+    __shared__ float s_blk_u[4];
+    __shared__ float s_blk_lb[4];
+    __shared__ int s_blk_r[4];
+    if (lane == 0) {
+        s_blk_r[warp] = row;
+        if (row < V) {
+            ub_out[row] = u_acc + err_hi;
+            s_blk_u[warp] = u_acc;
+            s_blk_lb[warp] = u_acc - err_lo;
+        } else {
+            s_blk_u[warp] = -3.0e38f;
+            s_blk_lb[warp] = -3.0e38f;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float best_u = s_blk_u[0];
+        int best_r = s_blk_r[0];
+        float best_lb = s_blk_lb[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (s_blk_u[w] > best_u || (s_blk_u[w] == best_u && s_blk_r[w] < best_r)) {
+                best_u = s_blk_u[w];
+                best_r = s_blk_r[w];
+            }
+            if (s_blk_lb[w] > best_lb) best_lb = s_blk_lb[w];
+        }
+        if (best_r < V) {
+            const unsigned long long pk = (static_cast<unsigned long long>(float_to_ordered_u32(best_u)) << 32) |
+                                          static_cast<unsigned long long>(static_cast<uint32_t>(V - 1 - best_r));
+            if (pk > seed_pack[0]) atomicMax(&seed_pack[0], pk);
+        }
+        const uint32_t lb_ord = float_to_ordered_u32(best_lb);
+        if (lb_ord > max_lb[0]) atomicMax(&max_lb[0], lb_ord);
+    }
+}
+
+__device__ __forceinline__ float exact_s8_half_dot_gen(
+    const uint8_t* __restrict__ wire_s8k, int row, int K,
+    const float* __restrict__ x_tok, int part, int lane) {
+    const int nsb = K >> 8;
+    const int g = lane >> 3;
+    const int idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* wr = wire_s8k + static_cast<size_t>(row) * nsb * kSbBytes;
+    float acc = 0.0f;
+    for (int sb = part; sb < nsb; sb += 2) {
+        const uint8_t* sbp = wr + static_cast<size_t>(sb) * kSbBytes;
+        const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+        const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+        uint32_t ww[2];
+        if (a & 2) {
+            const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+            ww[0] = (w0 >> 16) | (w1 << 16);
+            ww[1] = (w1 >> 16) | (w2 << 16);
+        } else {
+            ww[0] = wp[0];
+            ww[1] = wp[1];
+        }
+        const float4* xp = reinterpret_cast<const float4*>(x_tok + sb * 256 + idx0);
+        const float4 xa = xp[0], xb = xp[1];
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+        acc += eff * s;
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+    return acc;
+}
+
+__device__ __forceinline__ float bp_apply_logit_xform(float v, float scale, float softcap) {
+    if (scale != 1.0f) v *= scale;
+    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+    return v;
+}
+
+__global__ void __launch_bounds__(64) k_bp_seed_exact_gen(
+    const uint8_t* __restrict__ wire_s8k, const float* __restrict__ x,
+    const unsigned long long* __restrict__ seed_pack, const unsigned int* __restrict__ max_lb,
+    int V, int K, float logit_scale, float softcap, float* __restrict__ thresh) {
+    __shared__ float s_part[2];
+    const int part = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = (V - 1) - static_cast<int>(static_cast<uint32_t>(seed_pack[0] & 0xFFFFFFFFull));
+    const float hacc = exact_s8_half_dot_gen(wire_s8k, r, K, x, part, lane);
+    if (lane == 0) s_part[part] = hacc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float ex = bp_apply_logit_xform(s_part[0] + s_part[1], logit_scale, softcap);
+        const float lb = bp_apply_logit_xform(ordered_u32_to_float(max_lb[0]), logit_scale, softcap);
+        const float best = fmaxf(ex, lb);
+        const float guard = 1e-4f * fabsf(best) + 1e-4f;
+        thresh[0] = best - guard;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_bp_filter_gen(
+    const float* __restrict__ ub, const float* __restrict__ thresh, int V,
+    float logit_scale, float softcap, int* __restrict__ surv_idx, int* __restrict__ surv_cnt) {
+    const int t = blockIdx.y;
+    const int r = blockIdx.x * 256 + threadIdx.x;
+    if (r >= V) return;
+    const float u = bp_apply_logit_xform(ub[static_cast<size_t>(t) * V + r], logit_scale, softcap);
+    if (u >= thresh[t]) {
+        const int pos = atomicAdd(&surv_cnt[t], 1);
+        if (pos < kMaxSurv) surv_idx[static_cast<size_t>(t) * kMaxSurv + pos] = r;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_bp_stage2_exact_gen(
+    const uint8_t* __restrict__ wire_s8k, const float* __restrict__ x,
+    const int* __restrict__ surv_idx, const int* __restrict__ surv_cnt,
+    const unsigned long long* __restrict__ seed_pack, int V, int K,
+    float logit_scale, float softcap,
+    float* __restrict__ part_v, int* __restrict__ part_i,
+    unsigned int* __restrict__ part_ctr, int* __restrict__ argmax_out) {
+    const int b = blockIdx.x;
+    const int nb = gridDim.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rslot = warp >> 1;
+    const int part = warp & 1;
+
+    const int raw_cnt = surv_cnt[0];
+    const bool overflow = (raw_cnt > kMaxSurv);
+    const int total = overflow ? V : raw_cnt;
+
+    __shared__ float s_part[2][2];
+    __shared__ float s_bv[2];
+    __shared__ int s_bi[2];
+    __shared__ bool s_last;
+
+    float best_v = -3.402823466e+38f;
+    int best_i = 0;
+    const int stride = nb * 2;
+    for (int base = b * 2; base < total; base += stride) {
+        const int idx = base + rslot;
+        const bool active = (idx < total);
+        const int r = active ? (overflow ? idx : surv_idx[idx]) : 0;
+        if (active) {
+            const float hacc = exact_s8_half_dot_gen(wire_s8k, r, K, x, part, lane);
+            if (lane == 0) s_part[rslot][part] = hacc;
+        }
+        __syncthreads();
+        if (active && part == 0 && lane == 0) {
+            const float val = bp_apply_logit_xform(s_part[rslot][0] + s_part[rslot][1], logit_scale, softcap);
+            if (val > best_v || (val == best_v && r < best_i)) {
+                best_v = val;
+                best_i = r;
+            }
+        }
+        __syncthreads();
+    }
+    if (part == 0 && lane == 0) { s_bv[rslot] = best_v; s_bi[rslot] = best_i; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = s_bv[0];
+        int bi = s_bi[0];
+        if (s_bv[1] > bv || (s_bv[1] == bv && s_bi[1] < bi)) { bv = s_bv[1]; bi = s_bi[1]; }
+        part_v[b] = bv;
+        part_i[b] = bi;
+        __threadfence();
+        s_last = (atomicAdd(&part_ctr[0], 1u) == static_cast<unsigned int>(nb - 1));
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        float bv = -3.402823466e+38f;
+        int bi = (V - 1) - static_cast<int>(static_cast<uint32_t>(seed_pack[0] & 0xFFFFFFFFull));
+        for (int k = threadIdx.x; k < nb; k += 32) {
+            const float ov = static_cast<const volatile float*>(part_v)[k];
+            const int oi = static_cast<const volatile int*>(part_i)[k];
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (threadIdx.x == 0) {
+            argmax_out[0] = bi;
+            part_ctr[0] = 0u;
+        }
+    }
+}
+
+#if !defined(STRATA_USE_HIP)
 // =====================================================================================================================
 // DFlash2 Draft Head Top-16 Reusing Resident BwVheadBitplane (0 MiB extra head VRAM, sm_120 m16n8k32 INT8 TC!)
 // =====================================================================================================================
@@ -1076,16 +1407,13 @@ __global__ void __launch_bounds__(256) k_bp_draft_merge_exact(
     }
 }
 
+#endif  // !defined(STRATA_USE_HIP) (TC / DFlash2 draft kernels)
+
 }  // namespace
-#endif  // !defined(STRATA_USE_HIP)
 
 bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* qp, const float* ep,
                     int V, int K, uint64_t keep_free, int device, std::string& err) {
     bw_vhead_release(bp);
-#if defined(STRATA_USE_HIP)
-    (void)wire_s8k; (void)qp; (void)ep; (void)V; (void)K; (void)keep_free; (void)device; (void)err;
-    return true;
-#else
     if (!bw::vhead_on(device) || (!wire_s8k && !(qp && ep)) || K != 2048 || V <= 0) return true;
     const size_t hi_bytes = static_cast<size_t>(V) * 1024;
     const size_t ep_bytes = ep ? 0 : static_cast<size_t>(V) * kGroups * sizeof(float);
@@ -1135,7 +1463,6 @@ bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* 
     std::fprintf(stderr, "q4lite bw: lossless kBlocks=64 bit-plane lm_head built (%.1f MiB, V=%d, qp=%s)\n",
                  bp.bytes / 1048576.0, V, qp ? "yes" : "wire");
     return true;
-#endif
 }
 
 void bw_vhead_release(BwVheadBitplane& bp) {
@@ -1146,10 +1473,6 @@ void bw_vhead_release(BwVheadBitplane& bp) {
 
 bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err) {
     bw_vhead_scratch_free(sc);
-#if defined(STRATA_USE_HIP)
-    (void)max_n; (void)V; (void)err;
-    return true;
-#else
     if (max_n <= 0 || V <= 0) return true;
     const int mn = std::min(max_n, 16);
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -1164,10 +1487,14 @@ bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& e
     const size_t b_pi = al(static_cast<size_t>(mn) * kStage2Blocks * sizeof(int));
     const size_t b_txq = al(static_cast<size_t>(mn) * kK * sizeof(int8_t));
     const size_t b_txs = al(static_cast<size_t>(mn) * kGroups * sizeof(float));
+#if !defined(STRATA_USE_HIP)
     const size_t b_dxq = al(8ull * kK * sizeof(int8_t));
     const size_t b_dxd = al(8ull * kGroups * sizeof(float));
     const size_t b_dcv = al(8ull * kDraftBlocks * kDraftCandK * sizeof(float));
     const size_t b_dci = al(8ull * kDraftBlocks * kDraftCandK * sizeof(int32_t));
+#else
+    const size_t b_dxq = 0, b_dxd = 0, b_dcv = 0, b_dci = 0;
+#endif
     const size_t total = 2 * b_p + b_ub + b_sp + b_sm + 2 * b_su + b_sf + b_si + b_pv + b_pi +
                          2 * b_txq + b_txs + b_dxq + 2 * b_dxd + b_dcv + b_dci;
 
@@ -1195,13 +1522,14 @@ bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& e
     sc.tc_xq1      = static_cast<int8_t*>(take(b_txq));
     sc.tc_xq2      = static_cast<int8_t*>(take(b_txq));
     sc.tc_xs       = static_cast<float*>(take(b_txs));
-    sc.draft_xq    = static_cast<int8_t*>(take(b_dxq));
-    sc.draft_xd    = static_cast<float*>(take(b_dxd));
-    sc.draft_xbias = static_cast<float*>(take(b_dxd));
-    sc.draft_cval  = static_cast<float*>(take(b_dcv));
-    sc.draft_cidx  = static_cast<int32_t*>(take(b_dci));
+    if (b_dxq > 0) {
+        sc.draft_xq    = static_cast<int8_t*>(take(b_dxq));
+        sc.draft_xd    = static_cast<float*>(take(b_dxd));
+        sc.draft_xbias = static_cast<float*>(take(b_dxd));
+        sc.draft_cval  = static_cast<float*>(take(b_dcv));
+        sc.draft_cidx  = static_cast<int32_t*>(take(b_dci));
+    }
     return true;
-#endif
 }
 
 void bw_vhead_scratch_free(BwVheadScratch& sc) {
@@ -1211,13 +1539,14 @@ void bw_vhead_scratch_free(BwVheadScratch& sc) {
 
 void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N,
                      int* d_argmax, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)bp; (void)sc; (void)x; (void)N; (void)d_argmax; (void)s;
-#else
-    if (!bp.valid() || !sc.arena || N < 1 || sc.max_n < 1) return;
+    if (!bp.valid() || bp.K != 2048 || !sc.arena || N < 1 || sc.max_n < 1) return;
+#if !defined(STRATA_USE_HIP)
     int dev = 0;
     const bool has_tc80 = (cudaGetDevice(&dev) == cudaSuccess) && bw::device_profile(dev).has_tc_sm80;
     const unsigned grid_tc = static_cast<unsigned>((bp.V + 63) / 64);
+#else
+    const bool has_tc80 = false;
+#endif
     for (int off = 0; off < N; off += sc.max_n) {
         const int nb = std::min(sc.max_n, N - off);
         const float* x_sub = x + static_cast<size_t>(off) * kK;
@@ -1232,6 +1561,7 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
             else if (nb <= 12) launch_bp_stage1<12>(bp, sc, x_sub, nb, s);
             else launch_bp_stage1<16>(bp, sc, x_sub, nb, s);
         } else {
+#if !defined(STRATA_USE_HIP)
             k_bp_prep_tc<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
                                             sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
             if (nb <= 8) {
@@ -1241,6 +1571,7 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
                 k_bp_stage1_tc<16><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
                                                            sc.p_pos, sc.p_neg, bp.V, nb, sc.ub, sc.seed_pack, sc.max_lb);
             }
+#endif
         }
         k_bp_seed_exact<<<nb, 64, 0, s>>>(bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.seed_pack, sc.max_lb, nb, bp.V, sc.thresh);
         k_bp_filter<<<dim3(static_cast<unsigned>((bp.V + 255) / 256), nb), 256, 0, s>>>(sc.ub, sc.thresh, bp.V, sc.surv_idx, sc.surv_cnt);
@@ -1248,16 +1579,179 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
             bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.surv_idx, sc.surv_cnt, sc.seed_pack,
             bp.V, sc.part_v, sc.part_i, sc.part_ctr, am_sub);
     }
-#endif
 }
+
+bool bw_vhead_build_gen(BwVheadBitplane& bp, const uint8_t* wire_s8k, int V, int K,
+                        uint64_t keep_free, int device, std::string& err) {
+    bw_vhead_release(bp);
+    if (!wire_s8k || V <= 0 || K <= 0 || (K % 256) != 0) return true;
+    const int ng = K >> 6;
+    const size_t hi_bytes = static_cast<size_t>(V) * (K >> 1);
+    const size_t ep_bytes = static_cast<size_t>(V) * ng * sizeof(float);
+    const uint64_t need = hi_bytes + ep_bytes;
+    const uint64_t freeb = q4_free_device_bytes(device, nullptr);
+    if (need + keep_free > freeb) {
+        std::fprintf(stderr, "strata-v2: bit-plane lm_head skipped (need %.1f MiB + reserve %.1f MiB > free %.1f MiB)\n",
+                     need / 1048576.0, keep_free / 1048576.0, freeb / 1048576.0);
+        return true;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&bp.hi_nibbles), hi_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&bp.group_scales), ep_bytes) != cudaSuccess) {
+        cudaFree(bp.hi_nibbles);
+        bp.hi_nibbles = nullptr;
+        (void)cudaGetLastError();
+        return true;
+    }
+    bp.ep_view = bp.group_scales;
+    bp.borrowed_ep = false;
+    bp.wire_s8k = wire_s8k;
+    bp.qp_view = nullptr;
+    bp.V = V;
+    bp.K = K;
+    bp.bytes = need;
+    k_pack_s8k_bitplane_gen<<<V, 256>>>(wire_s8k, V, K, bp.hi_nibbles, bp.group_scales);
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) {
+        err = std::string("bw_vhead_build_gen: ") + cudaGetErrorString(e);
+        bw_vhead_release(bp);
+        return false;
+    }
+    return true;
+}
+
+bool bw_vhead_scratch_alloc_gen(BwVheadScratch& sc, int max_n, int V, int K, std::string& err) {
+    bw_vhead_scratch_free(sc);
+    if (max_n <= 0 || V <= 0 || K <= 0 || (K % 256) != 0) return true;
+    const int ng = K >> 6;
+    auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const size_t b_p  = al(static_cast<size_t>(ng) * sizeof(float));
+    const size_t b_ub = al(static_cast<size_t>(V) * sizeof(float));
+    const size_t b_sp = al(sizeof(unsigned long long));
+    const size_t b_sm = al(sizeof(int));
+    const size_t b_su = al(sizeof(unsigned int));
+    const size_t b_sf = al(sizeof(float));
+    const size_t b_si = al(static_cast<size_t>(kMaxSurv) * sizeof(int));
+    const size_t b_pv = al(static_cast<size_t>(kStage2Blocks) * sizeof(float));
+    const size_t b_pi = al(static_cast<size_t>(kStage2Blocks) * sizeof(int));
+    const size_t total = 2 * b_p + b_ub + b_sp + b_sm + 2 * b_su + b_sf + b_si + b_pv + b_pi;
+    const cudaError_t e = cudaMalloc(&sc.arena, total);
+    if (e != cudaSuccess) {
+        err = std::string("bw_vhead_scratch_alloc_gen: ") + cudaGetErrorString(e);
+        return false;
+    }
+    sc.arena_bytes = total;
+    sc.max_n = 1;
+    sc.V = V;
+    uint8_t* p = static_cast<uint8_t*>(sc.arena);
+    auto take = [&](size_t b) { uint8_t* r = p; p += b; return static_cast<void*>(r); };
+    sc.p_pos     = static_cast<float*>(take(b_p));
+    sc.p_neg     = static_cast<float*>(take(b_p));
+    sc.ub        = static_cast<float*>(take(b_ub));
+    sc.seed_pack = static_cast<unsigned long long*>(take(b_sp));
+    sc.surv_cnt  = static_cast<int*>(take(b_sm));
+    sc.max_lb    = static_cast<unsigned int*>(take(b_su));
+    sc.part_ctr  = static_cast<unsigned int*>(take(b_su));
+    sc.thresh    = static_cast<float*>(take(b_sf));
+    sc.surv_idx  = static_cast<int*>(take(b_si));
+    sc.part_v    = static_cast<float*>(take(b_pv));
+    sc.part_i    = static_cast<int*>(take(b_pi));
+    return true;
+}
+
+void bw_vhead_argmax_gen(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x,
+                         int* d_argmax, cudaStream_t s, float logit_scale, float softcap) {
+    if (!bp.valid() || !bp.wire_s8k || !sc.arena) return;
+    const int ng = bp.K >> 6;
+    const size_t smem = static_cast<size_t>(2 * ng) * sizeof(float);
+    k_bp_prep_gen<<<1, 256, 0, s>>>(x, bp.V, bp.K, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
+    k_bp_stage1_gen<<<static_cast<unsigned>((bp.V + 3) / 4), 128, smem, s>>>(
+        bp.hi_nibbles, bp.ep_view, x, sc.p_pos, sc.p_neg, bp.V, bp.K, sc.ub, sc.seed_pack, sc.max_lb);
+    k_bp_seed_exact_gen<<<1, 64, 0, s>>>(bp.wire_s8k, x, sc.seed_pack, sc.max_lb, bp.V, bp.K, logit_scale, softcap, sc.thresh);
+    k_bp_filter_gen<<<dim3(static_cast<unsigned>((bp.V + 255) / 256), 1), 256, 0, s>>>(
+        sc.ub, sc.thresh, bp.V, logit_scale, softcap, sc.surv_idx, sc.surv_cnt);
+    k_bp_stage2_exact_gen<<<kStage2Blocks, 128, 0, s>>>(
+        bp.wire_s8k, x, sc.surv_idx, sc.surv_cnt, sc.seed_pack, bp.V, bp.K, logit_scale, softcap,
+        sc.part_v, sc.part_i, sc.part_ctr, d_argmax);
+}
+
+#if defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(128) k_bp_draft_exact_topk16_hip(
+    const uint8_t* __restrict__ wire_s8k,
+    const int8_t* __restrict__ qp,
+    const float* __restrict__ ep,
+    const float* __restrict__ x_rot,
+    int V, int ndraft,
+    float* __restrict__ out_val,
+    int32_t* __restrict__ out_tok) {
+    const int tok = blockIdx.x;
+    if (tok >= ndraft) return;
+    const float* xt = x_rot + static_cast<size_t>(tok) * kK;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float best_v[16];
+    int32_t best_i[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) { best_v[k] = -3.0e38f; best_i[k] = 0x7fffffff; }
+
+    for (int r = warp; r < V; r += 4) {
+        const float v = exact_s8_half_dot(wire_s8k, qp, ep, r, xt, 0, lane) +
+                        exact_s8_half_dot(wire_s8k, qp, ep, r, xt, 1, lane);
+        if (lane == 0) {
+            if (v > best_v[15] || (v == best_v[15] && r < best_i[15])) {
+                int p = 15;
+                while (p > 0 && (v > best_v[p - 1] || (v == best_v[p - 1] && r < best_i[p - 1]))) {
+                    best_v[p] = best_v[p - 1];
+                    best_i[p] = best_i[p - 1];
+                    --p;
+                }
+                best_v[p] = v;
+                best_i[p] = r;
+            }
+        }
+    }
+    __shared__ float s_v[64];
+    __shared__ int32_t s_i[64];
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            s_v[warp * 16 + k] = best_v[k];
+            s_i[warp * 16 + k] = best_i[k];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 0; i < 16; ++i) {
+            int bj = i;
+            float bv = s_v[i];
+            int32_t bi = s_i[i];
+            for (int j = i + 1; j < 64; ++j) {
+                if (s_v[j] > bv || (s_v[j] == bv && s_i[j] < bi)) {
+                    bv = s_v[j]; bi = s_i[j]; bj = j;
+                }
+            }
+            if (bj != i) { s_v[bj] = s_v[i]; s_i[bj] = s_i[i]; s_v[i] = bv; s_i[i] = bi; }
+            out_val[tok * 16 + i] = s_v[i];
+            out_tok[tok * 16 + i] = s_i[i];
+        }
+    }
+}
+#endif
 
 void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x_rot, int ndraft,
                            float* out_val, int32_t* out_tok, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
-    (void)bp; (void)sc; (void)x_rot; (void)ndraft; (void)out_val; (void)out_tok; (void)s;
+    (void)sc;
+    if (!bp.valid() || bp.K != 2048 || ndraft < 1 || ndraft > 8) return;
+    k_bp_draft_exact_topk16_hip<<<ndraft, 128, 0, s>>>(
+        bp.wire_s8k, bp.qp_view, bp.ep_view, x_rot, bp.V, ndraft, out_val, out_tok);
 #else
     int dev = 0;
-    if (!bp.valid() || !sc.arena || !sc.draft_xq || ndraft < 1 || ndraft > 8) return;
+    if (!bp.valid() || bp.K != 2048 || !sc.arena || !sc.draft_xq || ndraft < 1 || ndraft > 8) return;
     if (cudaGetDevice(&dev) != cudaSuccess || !bw::device_profile(dev).has_tc_sm80) return;
     k_bp_draft_quant<<<ndraft, 256, 0, s>>>(x_rot, ndraft, sc.draft_xq, sc.draft_xd, sc.draft_xbias);
     k_bp_draft_scan_tc<<<kDraftBlocks, 128, 0, s>>>(

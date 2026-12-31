@@ -30,6 +30,7 @@ struct LoaderImpl {
     std::string& err;
     bool dry = true;
     bool stream_pack = false;
+    bool no_pack_env = false;
     bool bf16_gates = false;
     int compact_trunk_mode = 0;   // 0=off, 1=s4, 2=gdn_s4, 3=s6
     int tiered_head_k = 0;        // STRATA_Q4_TIERED_HEAD: 0=off, >0=hot INT8 prefix rows (middle cold Q4_G64, tail 512 INT8)
@@ -332,6 +333,12 @@ struct LoaderImpl {
         if (m.layer_end >= c.n_layers) {
             if (tiered_head_k > 0) {
                 if (!tiered_head_mat("lm_head.weight", c.V, D)) return false;
+            } else if (bw::vhead_on(m.device_) && !no_pack_env && (dry || d_stage != nullptr)) {
+                const bool prev_sp = stream_pack;
+                stream_pack = true;
+                const bool okh = mat("lm_head.weight", c.V, D, m.head);
+                stream_pack = prev_sp;
+                if (!okh) return false;
             } else {
                 if (!mat("lm_head.weight", c.V, D, m.head)) return false;
             }
@@ -467,6 +474,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         const char* pf = std::getenv("STRATA_Q4_PF_I8");
         const char* pft = std::getenv("STRATA_Q4_PF_I8_TRUNK");
         bool ok = pack_on && !(np1 && np1[0] == '1') && !np2;
+        L.no_pack_env = (np1 && np1[0] == '1') || (np2 != nullptr);
 #if defined(STRATA_USE_HIP)
         // HIP: stream-pack inline when the register-direct int8 WMMA trunk path is active (gfx11 / gfx12 default); keep Strix Halo wire-direct unless STRATA_Q4_PACK_S8=1 explicitly
         cudaDeviceProp dp{};
@@ -494,7 +502,10 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 else if (v == 1) L.tiered_head_k = 32768;
                 else L.tiered_head_k = v;
             } else if (f.man().odce8_rht) {
-                L.tiered_head_k = 32768;
+                const uint64_t avail_b = q4_free_device_bytes(device_, nullptr);
+                const uint64_t exp_b = opt.load_experts ? f.section_bytes(4) : 0;
+                const bool vhead_fits = bw::vhead_on(device_) && (avail_b > exp_b + opt.reserve_bytes + (2600ULL << 20));
+                L.tiered_head_k = vhead_fits ? 0 : 32768;
             }
         }
 #if defined(STRATA_USE_HIP)
@@ -526,7 +537,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     e = cudaMallocHost(&st, kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
     L.stage = static_cast<uint8_t*>(st);
-    if (L.stream_pack || L.tiered_head_k > 0) {
+    if (L.stream_pack || L.tiered_head_k > 0 || (bw::vhead_on(device_) && !L.no_pack_env)) {
         e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
         if (e != cudaSuccess) { cudaFreeHost(st); err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
     }

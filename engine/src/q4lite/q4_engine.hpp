@@ -141,6 +141,7 @@ public:
     float* taps_win_dev() const;
     int taps_width() const;
     bool has_ple() const;
+    gpu::BwTree16Dev* tree16_dev();
     bool spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
                           const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0);
     void spec_tree_finish(int keep, const int* accepted_toks);

@@ -1,5 +1,6 @@
 // src/v2/v2_engine.cu - Generic Dense GQA inference engine, graph capture, CLI & serve for `.strata v2`.
 #include "v2_engine.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
 
@@ -1334,6 +1335,10 @@ void V2Engine::destroy_graph_() {
 
 void V2Engine::destroy() {
     destroy_graph_();
+#if !defined(STRATA_USE_SYCL)
+    strata::q4lite::gpu::bw_vhead_release(vhead_bp_);
+    strata::q4lite::gpu::bw_vhead_scratch_free(vhead_sc_);
+#endif
     if (!owned_allocs_.empty() || !owned_host_allocs_.empty()) {
         int prev = -1;
         cudaGetDevice(&prev);
@@ -1432,7 +1437,7 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
         h_embed_stage_ = static_cast<uint8_t*>(hs);
     }
     d_pos_     = static_cast<int*>(alloc(sizeof(int), "d_pos"));
-    d_argmax_  = static_cast<int*>(alloc(sizeof(int), "d_argmax"));
+    d_argmax_  = static_cast<int*>(alloc(static_cast<size_t>(kMaxVerifyN) * sizeof(int), "d_argmax"));
     d_h_       = static_cast<float*>(alloc(static_cast<size_t>(N) * H * sizeof(float), "d_h"));
     d_x_       = static_cast<float*>(alloc(static_cast<size_t>(N) * H * sizeof(float), "d_x"));
     d_q_       = static_cast<float*>(alloc(static_cast<size_t>(N) * Q * sizeof(float), "d_q"));
@@ -1449,7 +1454,11 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
     d_act_     = static_cast<float*>(alloc(static_cast<size_t>(N) * I * sizeof(float), "d_act"));
     d_ffn_     = static_cast<float*>(alloc(static_cast<size_t>(N) * H * sizeof(float), "d_ffn"));
     d_rot_in_  = static_cast<float*>(alloc(static_cast<size_t>(N) * max_dim_ * sizeof(float), "d_rot_in"));
-    d_rot_out_ = static_cast<float*>(alloc(static_cast<size_t>(N) * max_dim_ * sizeof(float), "d_rot_out"));
+    size_t rot_out_elems = static_cast<size_t>(N) * max_dim_;
+    if (model.lm_head.use_rht) {
+        rot_out_elems = std::max(rot_out_elems, static_cast<size_t>(kMaxVerifyN) * static_cast<size_t>(vocab_));
+    }
+    d_rot_out_ = static_cast<float*>(alloc(rot_out_elems * sizeof(float), "d_rot_out"));
     const size_t q8_blocks = static_cast<size_t>(N) * ((max_dim_ + 63) / 64);
 #if !defined(STRATA_USE_SYCL)
     d_xq_      = static_cast<int8_t*>(alloc(static_cast<size_t>(N) * max_dim_, "d_xq"));
@@ -1460,7 +1469,7 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
 #else
     d_q8_      = alloc(q8_blocks * sizeof(strata::ling32::gpu::Q8Blk), "d_q8");
 #endif
-    d_logits_  = static_cast<float*>(alloc(static_cast<size_t>(vocab_) * sizeof(float), "d_logits"));
+    d_logits_  = static_cast<float*>(alloc(static_cast<size_t>(kMaxVerifyN) * static_cast<size_t>(vocab_) * sizeof(float), "d_logits"));
     if (!d_ids_ || !d_pos_ || !d_argmax_ || !d_h_ || !d_x_ || !d_q_ || !d_k_ || !d_v_ ||
         !d_attn_ || !d_o_ || !d_gate_ || !d_up_ || !d_act_ || !d_ffn_ ||
         !d_rot_in_ || !d_rot_out_ || !d_logits_ ||
@@ -1575,6 +1584,44 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
         }();
         if (sk_tc_env && strata::ling32::gpu::g_tc_min_n == 0) {
             strata::ling32::gpu::g_tc_min_n = 16;
+        }
+        static const int vhead_bp_env = [] {
+            const char* e = std::getenv("STRATA_V2_VHEAD_BP");
+            return (e && e[0] == '0') ? 0 : 1;
+        }();
+        if (vhead_bp_env && model.lm_head.code == 8 && !model.lm_head.use_rht &&
+            model.lm_head.bias == nullptr &&
+            (H % 256) == 0 && vocab_ > 0 && a.logit_scale > 0.0f && a.final_logit_softcap >= 0.0f) {
+            std::string verr;
+#ifdef _WIN32
+            constexpr uint64_t kKeepFree = 2560ULL * 1024ULL * 1024ULL;
+#else
+            constexpr uint64_t kKeepFree = 1024ULL * 1024ULL * 1024ULL;
+#endif
+            if (strata::q4lite::gpu::bw_vhead_build_gen(
+                    vhead_bp_, static_cast<const uint8_t*>(model.lm_head.p),
+                    vocab_, H, kKeepFree, opts_.device, verr) &&
+                vhead_bp_.valid()) {
+                if (!strata::q4lite::gpu::bw_vhead_scratch_alloc_gen(vhead_sc_, 1, vocab_, H, verr)) {
+                    std::fprintf(stderr, "strata-v2: bit-plane scratch alloc failed (%s); falling back to gemv_sk\n",
+                                 verr.c_str());
+                    strata::q4lite::gpu::bw_vhead_release(vhead_bp_);
+                } else {
+                    std::fprintf(stderr, "strata-v2: vhead_bp=on (%.1f MiB, V=%d, K=%d)\n",
+                                 (vhead_bp_.bytes + vhead_sc_.arena_bytes) / 1048576.0, vocab_, H);
+                }
+            } else {
+                if (!verr.empty()) {
+                    std::fprintf(stderr, "strata-v2: vhead_bp=off (%s)\n", verr.c_str());
+                } else {
+                    std::fprintf(stderr, "strata-v2: vhead_bp=off (insufficient free VRAM)\n");
+                }
+                strata::q4lite::gpu::bw_vhead_release(vhead_bp_);
+            }
+        } else {
+            std::fprintf(stderr, "strata-v2: vhead_bp=off (env=%d code=%d rht=%d scale=%.3f softcap=%.3f)\n",
+                         vhead_bp_env, model.lm_head.code, model.lm_head.use_rht ? 1 : 0,
+                         a.logit_scale, a.final_logit_softcap);
         }
     }
 #endif
@@ -1929,30 +1976,39 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
     if (want_logits || want_argmax) {
         const float* h_last = d_h_ + static_cast<size_t>(n - 1) * H;
         strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
-        if (model_->lm_head.use_rht) {
-            const int8_t* s_h = model_->sign_for(H);
 #if !defined(STRATA_USE_SYCL)
-            strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, 1, H, stream_);
-#else
-            auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
-            strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, 1, H, stream_);
+        if (!want_logits && want_argmax && a.logit_scale > 0.0f && a.final_logit_softcap >= 0.0f &&
+            vhead_bp_.valid() && vhead_sc_.arena != nullptr) {
+            strata::q4lite::gpu::bw_vhead_argmax_gen(vhead_bp_, vhead_sc_, d_x_, d_argmax_, stream_,
+                                                     a.logit_scale, a.final_logit_softcap);
+        } else
 #endif
-        }
-        run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, 1, d_logits_);
-        if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
+        {
+            if (model_->lm_head.use_rht) {
+                const int8_t* s_h = model_->sign_for(H);
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, 1, H, stream_);
+#else
+                auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
+                strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, 1, H, stream_);
+#endif
+            }
+            run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, 1, d_logits_);
+            if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
 #if defined(STRATA_USE_SYCL)
-            syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, vocab_, stream_);
+                syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, vocab_, stream_);
 #else
-            k_v2_scale_softcap_f32<<<(vocab_ + 255) / 256, 256, 0, stream_>>>(
-                d_logits_, a.logit_scale, a.final_logit_softcap, vocab_);
+                k_v2_scale_softcap_f32<<<(vocab_ + 255) / 256, 256, 0, stream_>>>(
+                    d_logits_, a.logit_scale, a.final_logit_softcap, vocab_);
 #endif
-        }
-        if (want_argmax) {
+            }
+            if (want_argmax) {
 #if defined(STRATA_USE_SYCL)
-            syk::argmax_f32(d_logits_, vocab_, d_argmax_, stream_);
+                syk::argmax_f32(d_logits_, vocab_, d_argmax_, stream_);
 #else
-            k_v2_argmax_f32<<<1, 256, 0, stream_>>>(d_logits_, vocab_, d_argmax_);
+                k_v2_argmax_f32<<<1, 256, 0, stream_>>>(d_logits_, vocab_, d_argmax_);
 #endif
+            }
         }
     }
 
@@ -1962,6 +2018,85 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
 #else
     k_v2_inc_pos<<<1, 1, 0, stream_>>>(d_pos_, n);
 #endif
+    return true;
+}
+
+void V2Engine::rewind_pos(int new_pos) {
+    if (new_pos < 0) new_pos = 0;
+    if (new_pos > opts_.max_ctx) new_pos = opts_.max_ctx;
+    pos_host_ = new_pos;
+    if (d_pos_) {
+        cudaMemcpyAsync(d_pos_, &pos_host_, sizeof(int), cudaMemcpyHostToDevice, stream_);
+    }
+}
+
+bool V2Engine::verify_window_greedy(const int* ids_host, int n, int* argmax_out, std::string& err) {
+    if (!model_ || n < 2 || n > kMaxVerifyN || n > opts_.max_tokens) {
+        err = "v2 verify_window_greedy invalid n=" + std::to_string(n);
+        return false;
+    }
+    if (pos_host_ + n > opts_.max_ctx) {
+        err = "v2 verify_window_greedy exceeds max_ctx=" + std::to_string(opts_.max_ctx);
+        return false;
+    }
+    if (model_->embed_on_host) {
+        const size_t rb = model_->embed_row_bytes;
+        const uint8_t* tbl = model_->embed_host_buf.data();
+        const int max_id = model_->embed.rows - 1;
+        for (int i = 0; i < n; ++i) {
+            const int tid = std::max(0, std::min(max_id, ids_host[i]));
+            std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * rb, tbl + static_cast<size_t>(tid) * rb, rb);
+        }
+        if (cudaMemcpyAsync(d_embed_rows_, h_embed_stage_, static_cast<size_t>(n) * rb, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "v2 verify H2D host-embed failed";
+            return false;
+        }
+    }
+    if (cudaMemcpyAsync(d_ids_, ids_host, static_cast<size_t>(n) * sizeof(int), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(d_pos_, &pos_host_, sizeof(int), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        err = "v2 verify H2D ids/pos failed";
+        return false;
+    }
+    if (!forward_body_(d_ids_, n, false, false, false)) {
+        err = "v2 verify forward_body_ failed";
+        return false;
+    }
+    const V2ArchSpec& a = model_->man.arch;
+    const int H = a.hidden_size;
+    const float eps = a.rms_norm_eps;
+    strata::ling32::gpu::rmsnorm(d_h_, model_->output_norm, eps, d_x_, n, H, stream_);
+    if (model_->lm_head.use_rht) {
+        const int8_t* s_h = model_->sign_for(H);
+#if !defined(STRATA_USE_SYCL)
+        strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
+#else
+        auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
+        strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, n, H, stream_);
+#endif
+    }
+    run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, n, d_logits_);
+    if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
+#if defined(STRATA_USE_SYCL)
+        syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, n * vocab_, stream_);
+#else
+        k_v2_scale_softcap_f32<<<(n * vocab_ + 255) / 256, 256, 0, stream_>>>(
+            d_logits_, a.logit_scale, a.final_logit_softcap, n * vocab_);
+#endif
+    }
+    for (int i = 0; i < n; ++i) {
+#if defined(STRATA_USE_SYCL)
+        syk::argmax_f32(d_logits_ + static_cast<size_t>(i) * vocab_, vocab_, d_argmax_ + i, stream_);
+#else
+        k_v2_argmax_f32<<<1, 256, 0, stream_>>>(
+            d_logits_ + static_cast<size_t>(i) * vocab_, vocab_, d_argmax_ + i);
+#endif
+    }
+    if (cudaMemcpyAsync(argmax_out, d_argmax_, static_cast<size_t>(n) * sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "v2 verify D2H argmax failed";
+        return false;
+    }
+    pos_host_ += n;
     return true;
 }
 
@@ -2479,29 +2614,82 @@ int v2_run_cli(const V2CliOpts& o) {
         const auto t1 = std::chrono::steady_clock::now();
         std::vector<int> out;
         out.reserve(static_cast<size_t>(std::max(0, o.gen)));
-        for (int g = 0; g < o.gen; ++g) {
+        static const bool v2_suffix_on = [] {
+            const char* e = std::getenv("STRATA_V2_SUFFIX");
+            return !(e && e[0] == '0');
+        }();
+        const bool use_suffix = v2_suffix_on && (o.temp <= 0.0f) && (o.gen >= 4);
+        std::unique_ptr<strata::spec::SuffixDrafter> suf;
+        if (use_suffix) {
+            suf.reset(new strata::spec::SuffixDrafter(3, 64, static_cast<size_t>(eff_o.max_ctx) + 4096));
+            suf->append(reinterpret_cast<const int32_t*>(ids.data()), ids.size());
+        }
+        long suf_rounds = 0, suf_tried = 0, suf_acc = 0;
+        int made = 0;
+        while (made < o.gen) {
             out.push_back(cur);
-            if (g + 1 >= o.gen) break;
-            int nxt = 0;
-            if (o.temp > 0.0f) {
-                if (!eng.forward(&cur, 1, logits.data(), err, nullptr)) {
-                    std::fprintf(stderr, "v2 forward: %s\n", err.c_str());
-                    return 1;
-                }
-                nxt = v2_sample_logits(logits.data(), eng.vocab(), o.temp, o.top_p, o.top_k, rng);
-            } else {
-                if (!eng.forward(&cur, 1, nullptr, err, &nxt)) {
-                    std::fprintf(stderr, "v2 forward: %s\n", err.c_str());
-                    return 1;
+            if (suf) suf->append(reinterpret_cast<const int32_t*>(&cur), 1);
+            ++made;
+            if (made >= o.gen || eng.pos() >= eng.max_ctx()) break;
+
+            bool did_suf = false;
+            if (suf && (o.gen - made) >= 2 && (eng.max_ctx() - eng.pos()) >= 3) {
+                const int room = std::min(7, std::min(eff_o.max_tokens - 1, std::min(o.gen - made, eng.max_ctx() - eng.pos() - 1)));
+                int32_t draft[8] = {};
+                const int nd = room >= 2 ? suf->propose(room, draft) : 0;
+                if (nd >= 2) {
+                    int win[8] = {};
+                    int am[8] = {};
+                    win[0] = cur;
+                    for (int j = 0; j < nd; ++j) win[1 + j] = draft[j];
+                    const int pos0 = eng.pos();
+                    if (!eng.verify_window_greedy(win, nd + 1, am, err)) {
+                        std::fprintf(stderr, "v2 verify: %s\n", err.c_str());
+                        return 1;
+                    }
+                    int keep = 1;
+                    while (keep <= nd && am[keep - 1] == win[keep]) ++keep;
+                    eng.rewind_pos(pos0 + keep);
+                    ++suf_rounds;
+                    suf_tried += nd;
+                    suf_acc += (keep - 1);
+                    for (int j = 1; j < keep && made < o.gen; ++j) {
+                        out.push_back(win[j]);
+                        suf->append(reinterpret_cast<const int32_t*>(&win[j]), 1);
+                        ++made;
+                    }
+                    cur = am[keep - 1];
+                    did_suf = true;
                 }
             }
-            cur = nxt;
+            if (!did_suf) {
+                int nxt = 0;
+                if (o.temp > 0.0f) {
+                    if (!eng.forward(&cur, 1, logits.data(), err, nullptr)) {
+                        std::fprintf(stderr, "v2 forward: %s\n", err.c_str());
+                        return 1;
+                    }
+                    nxt = v2_sample_logits(logits.data(), eng.vocab(), o.temp, o.top_p, o.top_k, rng);
+                } else {
+                    if (!eng.forward(&cur, 1, nullptr, err, &nxt)) {
+                        std::fprintf(stderr, "v2 forward: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                cur = nxt;
+            }
         }
         const double dg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         const double pp_tps = (pf_s > 0.0) ? (static_cast<double>(ids.size()) / pf_s) : 0.0;
         const double dg_tps = (o.gen > 1 && dg_s > 0.0) ? (static_cast<double>(o.gen - 1) / dg_s) : 0.0;
-        std::printf("prompt %zu (%zu tokens): prefill %.3f s (%.2f tok/s); plain decode %d tokens %.3f s (%.2f tok/s) [graph=%s]\n",
-                    pi, ids.size(), pf_s, pp_tps, o.gen, dg_s, dg_tps, eng.graph_active() ? "on" : "off");
+        if (suf_rounds > 0) {
+            std::printf("prompt %zu (%zu tokens): prefill %.3f s (%.2f tok/s); decode %d tokens %.3f s (%.2f tok/s) [graph=%s, suffix=%ld rds %ld/%ld acc]\n",
+                        pi, ids.size(), pf_s, pp_tps, o.gen, dg_s, dg_tps,
+                        eng.graph_active() ? "on" : "off", suf_rounds, suf_acc, suf_tried);
+        } else {
+            std::printf("prompt %zu (%zu tokens): prefill %.3f s (%.2f tok/s); plain decode %d tokens %.3f s (%.2f tok/s) [graph=%s]\n",
+                        pi, ids.size(), pf_s, pp_tps, o.gen, dg_s, dg_tps, eng.graph_active() ? "on" : "off");
+        }
         std::printf("ids:");
         for (int t : out) std::printf(" %d", t);
         std::printf("\n");

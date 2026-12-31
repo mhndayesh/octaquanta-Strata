@@ -437,8 +437,34 @@ inline bool sub_fast_on(int dev, const char* env_name, bool default_in_fast = tr
     return env_flag_set(env_name, default_in_fast);
 }
 
+inline bool hip_rdna34_ok(int dev) {
+#if defined(STRATA_USE_HIP)
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64] = {};   // 0=unknown, 1=ok, -1=no
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v != 0) return v > 0;
+    cudaDeviceProp dp{};
+    const bool ok = (cudaGetDeviceProperties(&dp, dev) == cudaSuccess) &&
+                    (dp.warpSize == 32) && (dp.major >= 11);
+    cached[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+#else
+    (void)dev;
+    return false;
+#endif
+}
+
 // Stage 1 switches
-inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true); }
+inline bool vhead_on(int dev = -1)     {
+#if defined(STRATA_USE_HIP)
+    return hip_rdna34_ok(dev) && env_flag_set("STRATA_Q4_VHEAD_BP", true);
+#else
+    return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true);
+#endif
+}
 inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", false); }
 inline bool pdl_on(int dev = -1)       { return device_profile(dev).has_pdl_sm90 && sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
 inline bool l2_on(int dev = -1)        { return device_profile(dev).l2_persist_pin_bytes > 0 && sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
@@ -463,15 +489,33 @@ inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_S
 // Stage 3 switches (Zero-Doorbell MTP/Tree, graphed C32/C64)
 // NOTE: Speculative drafter quantization (Q8_G64 trunk + Q4_G64 shortlist head) is 100% lossless for
 //       greedy target verification -> ON in BOTH EXACT and FAST!
-inline bool mtp_q8_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_Q8", true); } // Q8_G64 MTP trunk + Q4_G64 shortlist draft head
-inline bool mtp_tree_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_TREE", true); } // 1-graph verify+commit + Zero-Doorbell MTP/Tree16
+inline bool mtp_q8_on(int dev = -1)    {
+#if defined(STRATA_USE_HIP)
+    return hip_rdna34_ok(dev) && env_flag_set("STRATA_Q4_MTP_Q8", true);
+#else
+    return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_Q8", true);
+#endif
+} // Q8_G64 MTP trunk + Q4_G64 shortlist draft head
+inline bool mtp_tree_on(int dev = -1)  {
+#if defined(STRATA_USE_HIP)
+    return hip_rdna34_ok(dev) && env_flag_set("STRATA_Q4_MTP_1GRAPH", true);
+#else
+    return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_TREE", true);
+#endif
+} // 1-graph verify+commit + Zero-Doorbell MTP/Tree16
 inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_BATCH_GRAPH", true); } // single-stream batched GDN/QSA + bucketed C8..C64 graphs
 
 // Stage 5B / 6 switches (100% Strata-native kernels)
 inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 16-way split-CTA GDN decode/verify/commit (bitwise identical)
 inline bool qsa_tc_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (sm_80+)
 inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL!)
-inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
+inline bool mtp_bpe_on(int dev = -1)   {
+#if defined(STRATA_USE_HIP)
+    return hip_rdna34_ok(dev) && env_flag_set("STRATA_Q4_MTP_BPE", true);
+#else
+    return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true);
+#endif
+}   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
 inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", false); }       // Opt-in 1-slice INT8 TC activations on S4_K MoE (NS=2 keeps Golden KL PASS & PAR C64 64/64!)
 inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16
 
@@ -486,7 +530,13 @@ inline bool df2_on(int dev = -1) {
     const bool arch_ok = (p.cc_major > 7) || (p.cc_major == 7 && p.cc_minor >= 5);   // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell
     return arch_ok && sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true);
 }
-inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", false); }    // Opt-in m=16 Hybrid Tree (default off, matching Engine A; --tree 16 or STRATA_BW_Q4_TREE16=1 enables)
+inline bool tree16_on(int dev = -1)     {
+#if defined(STRATA_USE_HIP)
+    return hip_rdna34_ok(dev) && env_flag_set("STRATA_Q4_TREE16", false);
+#else
+    return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", false);
+#endif
+}    // Opt-in m=16 Hybrid Tree (default off, matching Engine A; --tree 16 or STRATA_Q4_TREE16=1 enables)
 inline bool adapt_tree_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_ADAPT_TREE", true); } // Adaptive Tree width (N=8 uncertain prose vs N=16 chained/suffix)
 inline bool win_tc_on(int dev = -1)     {
     const auto& p = device_profile(dev);
