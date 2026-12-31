@@ -93,7 +93,7 @@ Measured live with zero manual `STRATA_*` env vars (`T-030` / `v0.4.2`, 9-arch f
 
 > **T-030 Async PLE Prefetch & Compact `Q4_0` GPU Dequant (`v0.4.2`) + T-029/T-026 Verification:** Persistent `PleBgWorker`, compact `Q4_0` raw gather + parameterized GPU `k_ple_q4_0_dequant` (`72 B/row` H2D vs `512 B/row` FP32), `eng.hint_next(...)` in 2×/MTP prefill loops, and pageable double buffers + zero-event `ple_decode_host` for `N < 32` decode (`fc7208d`, **Tests A–T `ALL PASS`**, `EXACT_IDENTICAL` greedy parity) raise `e8p12` `pp512` to **`5,166` plain / `5,548 t/s` MTP**, `fast_mix` plain to **`5,135 t/s`**, `mix` plain to **`4,806 t/s`**, `ultra_lite` to **`4,662` plain / `3,122` MTP**, and `ultra` MTP to **`3,140 t/s`**. Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` remain ON with zero manual flags. Full audit: [`OctaQuanta/audits/t030_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t030_all7_strata_prefill.json) · [`OctaQuanta/audits/t029_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t029_all7_strata_prefill.json) · [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-035` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-035` / `v0.5.1`)
 
 **Hugging Face Repo:** [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) · **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache 2.0)
 
@@ -133,7 +133,7 @@ hf download mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata \
 
 ### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-**Windows 9-Arch ROCm Prebuilt (`v0.5.0`):** Download **`octaquanta-strata-v0.5.0-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.0)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+**Windows 9-Arch ROCm Prebuilt (`v0.5.1`):** Download **`octaquanta-strata-v0.5.1-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.1)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
 
 See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
