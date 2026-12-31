@@ -128,6 +128,8 @@ hf download mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata \
 # Dense 30B (Muse-Glimmer-1.5-30B .strata v2 — no PLE/MTP needed)
 hf download mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata \
   --include "muse15_e8p12.strata" \
+  --include "config.json" \
+  --include "tokenizer*" \
   --local-dir ./Muse-Glimmer-1.5-30B-OctaQuanta-Strata
 ```
 
