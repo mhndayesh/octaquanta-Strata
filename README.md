@@ -59,11 +59,11 @@ Single-file Dense `.strata v2` (`schema_version=2`) models — **no `--ple-gguf`
 
 | File | Codec | Size (GB / GiB) | Best For |
 | --- | --- | ---: | --- |
-| **`muse15_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `9.78 / 9.11` | Fastest & smallest (**`715.8 pp512` / `35.2 t/s`**, `8.0604` PPL `S8_K` ref) |
-| **`muse15_s4k.strata`** | **`S4_K` (`4-bit`, code `4`)** | `16.02 / 14.92` | **Best quality (`6.7648` PPL `S8_K` ref, beats Meta `INT4-Q4_K` `6.8444`)**, `682.4 / 30.2 t/s` |
-| `muse15_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `12.90 / 12.01` | Near-BF16 Dense (`6.9349` PPL, `638.5 / 20.8 t/s`) |
-| `muse15_qtip_mix.strata` | `QTIP-2.5/3.0 Mix` | `12.17 / 11.33` | Balanced Dense (`7.0264` PPL, `618.3 / 21.3 t/s`) |
-| `muse15_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `11.34 / 10.56` | Compact Dense (`7.2371` PPL, `580.5 / 22.0 t/s`) |
+| **`muse15_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `9.78 / 9.11` | Fastest & smallest (**`980.7 pp512` / `35.2 t/s`**, `8.0604` PPL `S8_K` ref) |
+| **`muse15_s4k.strata`** | **`S4_K` (`4-bit`, code `4`)** | `16.02 / 14.92` | **Best quality (`6.7648` PPL `S8_K` ref, beats Meta `INT4-Q4_K` `6.8444`)**, `921.0 / 29.9 t/s` |
+| `muse15_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `12.90 / 12.01` | Near-BF16 Dense (`6.9349` PPL, `850.9 / 25.6 t/s`) |
+| `muse15_qtip_mix.strata` | `QTIP-2.5/3.0 Mix` | `12.17 / 11.33` | Balanced Dense (`7.0264` PPL, `788.3 / 25.0 t/s`) |
+| `muse15_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `11.34 / 10.56` | Compact Dense (`7.2371` PPL, `846.6 / 24.6 t/s`) |
 
 ---
 
