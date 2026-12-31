@@ -126,6 +126,11 @@ Build `engine/metal` via the macOS Metal preset (`.github/workflows/metal-build.
 | `STRATA_Q4_PLE_RAW` | **`1`** *(auto ON; `0`=off)* | Compact `Q4_0` raw PLE H2D (`72 B/row` vs `512 B/row` FP32) + GPU `k_ple_q4_0_dequant`; auto-disabled when `STRATA_PLE_CHECK` is non-zero (`T-030`) |
 | `STRATA_V2_AUTOTUNE` | **`auto`** | `.strata v2` Dense hardware auto-tuner (`auto` \| `0` \| `force`); persists `strata_v2_v4_*.cfg` profiles (`T-035`; rejects `TILE=2`, validates headers, 8-iter warmup, atomic writes) |
 | `STRATA_VERIFY_SHA256` / `--verify` | `0` *(opt-in)* | Full FIPS 180-4 SHA-256 verification of all `.strata` sections on open (`--info --verify` or `STRATA_VERIFY_SHA256=1`, `T-034`) |
+| `STRATA_Q4_VHEAD_BP` / `STRATA_V2_VHEAD_BP` | **`1`** *(auto on HIP RDNA3/4; `s4k` auto-skips)* | Lossless Cauchy-Schwarz bit-plane `lm_head` (`242.5 MiB` Qwen4 / `722.4 MiB` Muse 1.5, exact tie-preserving argmax, `T-037`) |
+| `STRATA_Q4_SUFFIX` / `STRATA_V2_SUFFIX` | **`1`** *(default ON; `0`=off)* | Lossless Suffix-Copy speculative decode (`128/128` bit-exact, `2.24×–2.46×` repeating speedup on `.strata v2`, `T-037`) |
+| `STRATA_Q4_MTP_1GRAPH` / `STRATA_Q4_MTP_BPE` | **`1`** *(default ON on HIP RDNA3/4)* | 1-Graph Zero-Doorbell MTP + 49,472-row BPE-frequency `Q4_G64` draft head (`~51 MiB`, `T-037`) |
+| `STRATA_Q4_TREE16` / `--tree 16` | `0` *(opt-in)* | Hybrid `Tree16` MTP+Suffix speculative verification (`T-037`) |
+| `STRATA_Q4_DFLASH2_AUTO` | **`1`** *(silent fallback)* | Auto-detect optional `*.dflash2.strata` companion (`0` to disable, `T-037`) |
 | `STRATA_V2_CUDA_IMMA` | **`1`** *(on `sm_75+`)* | Enables NVIDIA Tensor Core INT8 IMMA GEMM dispatch for `.strata v2` (`T-032`). Set `0` to force `dp4a` |
 | `OCTAQUANTA_CACHE_DIR` | platform default | Override persistent AutoTune cache directory (`%LOCALAPPDATA%\OctaQuanta\cache` on Windows, `$XDG_CACHE_HOME/octaquanta` on Linux/macOS) |
 | `STRATA_Q4_GRAPH` | **`0`** | HIP Graph capture (diverges at token 2 on `odce8_rht` — keep `0`) |
@@ -188,15 +193,15 @@ In addition to Qwen4-35B-A3B (`.strata v1.1`), `strata-q4-lite` on **CUDA/IMMA (
 - **HIP/CUDA Graph Capture & `--serve`:** Fixed device buffer addresses and on-device `*d_pos` allow automatic decode graph capture (`STRATA_V2_NO_GRAPH=1` to disable) and full `--info` / `--ids` / `--prompts` / `--serve` compatibility.
 - **Dense RDNA3/4 Optimizations, SHA-256 Verification & AutoTune v4 (`T-031` / `T-034` / `T-035`):** Adds planar `uint4` RDNA3/4 Dense INT8 WMMA prefill (up to **`48.4 TFLOPS`**), 3-barrier warp-register `FWHT-256`, `BS=512` persistent pair-LUT QTIP decode (`dmode=5`), `S8_K` Tensor Core prefill (`g_tc_min_n = 16`), `BK=16` tiled GQA prefill, fused Dense FFN (`odce8_v2_dense_act_rht_q8_planar`), zero-LDS direct decode GEMV (`k_odce8_dense_gemv_q8_nolut`), Windows WDDM `<= 18 GiB` clamp (`chunk=512, max_ctx=4096`), `--info --verify` / `STRATA_VERIFY_SHA256=1` FIPS 180-4 SHA-256 verification, and persistent AutoTune v4 cache (`strata_v2_v4_*.cfg`, rejecting `TILE=2`, validating headers, 8-iter warmup, atomic writes, WMMA guarded on non-WMMA GPUs via `dense_wmma_enabled(device)`).
 
-### `Muse-Glimmer-1.5-30B` `T-035` (AutoTune v4) `.strata v2` Summary (1× RX 9070 XT, `gfx1201`)
+### `Muse-Glimmer-1.5-30B` `T-037` (Lossless Bit-Plane `lm_head` + Default Suffix-Copy + AutoTune v4) `.strata v2` Summary (1× RX 9070 XT, `gfx1201`)
 
-| Variant | Size (GiB) | WikiText-2 `60×512` PPL | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **`muse15_e8p12`** | **`9.11`** | `8.0740` | **`980.7`** | **`804.2`** | **`35.2`** |
-| **`muse15_s4k`** | `14.92` | **`6.7764`** *(beats Meta `6.8444`)* | `921.0` | `725.5` | `29.9` |
-| **`muse15_qtip30`** | `12.02` | `6.9520` | `850.9` | `676.9` | `25.6` |
-| **`muse15_qtip_mix`** | `11.33` | `7.0435` | `788.3` | `656.9` | `25.0` |
-| **`muse15_qtip25`** | `10.56` | `7.2505` | `846.6` | `699.6` | `24.6` |
+| Variant | Size (GiB) | WikiText-2 `60×512` PPL | `pp512` (tok/s) | `pp2048` (tok/s) | Plain `vhead_bp` | Default `std512` | Repeating `rep512` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`muse15_e8p12`** | **`9.11`** | `8.0740` | **`1,004.1`** | **`805.3`** | **`37.3`** | **`54.2`** | **`83.6`** *(2.24×)* |
+| **`muse15_s4k`** | `14.92` | **`6.7764`** *(beats Meta `6.8444`)* | `927.8` | `726.7` | `30.8` *(bp off)* | `44.7` | `73.1` *(2.37×)* |
+| **`muse15_qtip30`** | `12.02` | `6.9520` | `849.6` | `675.3` | `26.4` | `33.8` | `60.5` *(2.29×)* |
+| **`muse15_qtip_mix`** | `11.33` | `7.0435` | `790.7` | `657.3` | `26.0` | `35.0` | `62.0` *(2.39×)* |
+| **`muse15_qtip25`** | `10.56` | `7.2505` | `846.4` | `703.1` | `25.6` | `36.3` | `63.0` *(2.46×)* |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](../assets/benchmarks/muse15_quality_vs_size.png)
 

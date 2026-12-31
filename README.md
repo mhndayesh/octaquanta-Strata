@@ -59,11 +59,11 @@ Single-file Dense `.strata v2` (`schema_version=2`) models — **no `--ple-gguf`
 
 | File | Codec | Size (GB / GiB) | Best For |
 | --- | --- | ---: | --- |
-| **`muse15_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `9.78 / 9.11` | Fastest & smallest (**`980.7 pp512` / `35.2 t/s`**, `8.0604` PPL `S8_K` ref) |
-| **`muse15_s4k.strata`** | **`S4_K` (`4-bit`, code `4`)** | `16.02 / 14.92` | **Best quality (`6.7648` PPL `S8_K` ref, beats Meta `INT4-Q4_K` `6.8444`)**, `921.0 / 29.9 t/s` |
-| `muse15_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `12.90 / 12.01` | Near-BF16 Dense (`6.9349` PPL, `850.9 / 25.6 t/s`) |
-| `muse15_qtip_mix.strata` | `QTIP-2.5/3.0 Mix` | `12.17 / 11.33` | Balanced Dense (`7.0264` PPL, `788.3 / 25.0 t/s`) |
-| `muse15_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `11.34 / 10.56` | Compact Dense (`7.2371` PPL, `846.6 / 24.6 t/s`) |
+| **`muse15_e8p12.strata`** | `E8P12` (`2.0 bpw`, code `11`) | `9.78 / 9.11` | Fastest & smallest (**`1,004.1 pp512` / `37.3 plain` / `54.2 std` / `83.6 rep`**, `8.0604` PPL `S8_K` ref) |
+| **`muse15_s4k.strata`** | **`S4_K` (`4-bit`, code `4`)** | `16.02 / 14.92` | **Best quality (`6.7648` PPL `S8_K` ref, beats Meta `INT4-Q4_K` `6.8444`)**, `927.8 / 30.8 plain / 44.7 std / 73.1 rep` |
+| `muse15_qtip30.strata` | `QTIP-3.0` (`3.0 bpw`, code `13`) | `12.90 / 12.01` | Near-BF16 Dense (`6.9349` PPL, `849.6 / 26.4 plain / 33.8 std / 60.5 rep`) |
+| `muse15_qtip_mix.strata` | `QTIP-2.5/3.0 Mix` | `12.17 / 11.33` | Balanced Dense (`7.0264` PPL, `790.7 / 26.0 plain / 35.0 std / 62.0 rep`) |
+| `muse15_qtip25.strata` | `QTIP-2.5` (`2.5 bpw`, code `12`) | `11.34 / 10.56` | Compact Dense (`7.2371` PPL, `846.4 / 25.6 plain / 36.3 std / 63.0 rep`) |
 
 ---
 
@@ -73,11 +73,11 @@ Full specification: [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) · CI wor
 
 | Backend | Target Hardware | ODCE8 Status |
 | --- | --- | --- |
-| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–U `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, `ple_q4_0_dequant`, `hc_read_fused_fn` `14/14` MTP parity, `T-031` Dense WMMA `48.4 TFLOPS`, & `T-032` host-emulated `cuda_imma+cv`; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,548 pp512` / `195.8 t/s` MTP / `175.3 t/s` @ 16K**) |
+| **AMD ROCm / HIP** | `gfx906..gfx1201` (RX 9070 XT live) | **Live-verified** (Tests A–U `ALL PASS` incl. `.strata v2` Dense/MoE/MLA, Block-256 RHT, `ple_q4_0_dequant`, `hc_read_fused_fn` `14/14` MTP parity, `T-031` Dense WMMA `48.4 TFLOPS`, `T-032` host-emulated `cuda_imma+cv`, & `T-037` lossless bit-plane `lm_head` + default Suffix-Copy; `codes 4, 9..13`, `--gpu2` & `--ep-gpu2`, up to **`5,851 pp2048` / `198.5 t/s` MTP2 / `175.3 t/s` @ 16K**) |
 | **NVIDIA CUDA** | `sm_60..sm_120` (CUDA 12.9 & 13.0) | **Host-emulated parity verified & CI-wired** (`.strata v1.1` & `.strata v2`, Tensor Core INT8 IMMA on `sm_75..sm_120` with `STRATA_V2_CUDA_IMMA=0` override, unified prefill + `codes 4, 9..13` + Block-256 RHT; awaiting community hardware validation) |
 | **Intel Arc SYCL** | `intel_gpu_bmg_g31` (oneAPI 2026.1) | **Host-emulated parity verified & CI-wired** (`.strata v2` SYCL dispatch `q4_sy_v2.cpp` + `codes 9..13` + SYCL `odce8_rht` / `odce8_moe_act` + Block-256 RHT; awaiting community hardware validation) |
 | **Apple Silicon Metal** | `macos-26` (pure MSL shaders) | **Host-emulated parity verified & CI-wired** (standalone `strata-v2-metal` / `v2_odce8.metal`, no `metal-cpp` required + `codes 9..13`, `E8P12_TAB`/`QTIP_LUT` + `q4m_odce8_*` + Block-256 RHT; awaiting community hardware validation) |
-| **x86-64 / ARM64 CPU Offload** | AVX2 / AVX-512 SpecMoEOff++ & portable C++20 | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00` on x86-64) |
+| **x86-64 / ARM64 CPU Offload** | Windows Clang AVX2+FMA+F16C, AVX-512 SpecMoEOff++ & portable C++20 | **Live-verified** (`Test K cpu_vs_gpu = 0.000000e+00`, `AVX2+FMA+F16C ALL PASS` on x86-64) |
 
 ---
 
@@ -93,7 +93,7 @@ Measured live with zero manual `STRATA_*` env vars (`T-030` / `v0.4.2`, 9-arch f
 
 > **T-030 Async PLE Prefetch & Compact `Q4_0` GPU Dequant (`v0.4.2`) + T-029/T-026 Verification:** Persistent `PleBgWorker`, compact `Q4_0` raw gather + parameterized GPU `k_ple_q4_0_dequant` (`72 B/row` H2D vs `512 B/row` FP32), `eng.hint_next(...)` in 2×/MTP prefill loops, and pageable double buffers + zero-event `ple_decode_host` for `N < 32` decode (`fc7208d`, **Tests A–T `ALL PASS`**, `EXACT_IDENTICAL` greedy parity) raise `e8p12` `pp512` to **`5,166` plain / `5,548 t/s` MTP**, `fast_mix` plain to **`5,135 t/s`**, `mix` plain to **`4,806 t/s`**, `ultra_lite` to **`4,662` plain / `3,122` MTP**, and `ultra` MTP to **`3,140 t/s`**. Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` remain ON with zero manual flags. Full audit: [`OctaQuanta/audits/t030_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t030_all7_strata_prefill.json) · [`OctaQuanta/audits/t029_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t029_all7_strata_prefill.json) · [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-035` / `T-037`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-035` / `T-037` / `v0.5.2`)
 
 **Hugging Face Repo:** [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) · **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache 2.0)
 
@@ -137,7 +137,7 @@ hf download mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata \
 
 ### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-**Windows 9-Arch ROCm Prebuilt (`v0.5.1`):** Download **`octaquanta-strata-v0.5.1-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.1)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+**Windows 9-Arch ROCm Prebuilt (`v0.5.2`):** Download **`octaquanta-strata-v0.5.2-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.2`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.2)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
 
 See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
