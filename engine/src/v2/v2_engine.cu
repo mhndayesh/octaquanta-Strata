@@ -1352,6 +1352,8 @@ void V2Engine::destroy() {
     d_embed_rows_ = nullptr;
     d_iota_ = nullptr;
     d_attn_gate_ = nullptr;
+    d_xq_ = nullptr;
+    d_xs_ = nullptr;
     kv_.clear();
     if (owns_stream_ && stream_) {
         cudaStreamDestroy(stream_);
@@ -1449,11 +1451,25 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
     d_rot_in_  = static_cast<float*>(alloc(static_cast<size_t>(N) * max_dim_ * sizeof(float), "d_rot_in"));
     d_rot_out_ = static_cast<float*>(alloc(static_cast<size_t>(N) * max_dim_ * sizeof(float), "d_rot_out"));
     const size_t q8_blocks = static_cast<size_t>(N) * ((max_dim_ + 63) / 64);
+#if !defined(STRATA_USE_SYCL)
+    d_xq_      = static_cast<int8_t*>(alloc(static_cast<size_t>(N) * max_dim_, "d_xq"));
+    d_xs_      = static_cast<float*>(alloc(q8_blocks * sizeof(float), "d_xs"));
+    if (a.is_moe) {
+        d_q8_  = alloc(q8_blocks * sizeof(strata::ling32::gpu::Q8Blk), "d_q8");
+    }
+#else
     d_q8_      = alloc(q8_blocks * sizeof(strata::ling32::gpu::Q8Blk), "d_q8");
+#endif
     d_logits_  = static_cast<float*>(alloc(static_cast<size_t>(vocab_) * sizeof(float), "d_logits"));
     if (!d_ids_ || !d_pos_ || !d_argmax_ || !d_h_ || !d_x_ || !d_q_ || !d_k_ || !d_v_ ||
         !d_attn_ || !d_o_ || !d_gate_ || !d_up_ || !d_act_ || !d_ffn_ ||
-        !d_rot_in_ || !d_rot_out_ || !d_q8_ || !d_logits_) {
+        !d_rot_in_ || !d_rot_out_ || !d_logits_ ||
+#if !defined(STRATA_USE_SYCL)
+        !d_xq_ || !d_xs_ || (a.is_moe && !d_q8_)
+#else
+        !d_q8_
+#endif
+        ) {
         destroy();
         return false;
     }
@@ -1551,6 +1567,17 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
     if (dense_code_mask != 0) {
         strata::q4lite::gpu::odce8_dense_autotune_or_load(opts_.device, dense_code_mask, H, I, stream_);
     }
+#if !defined(STRATA_USE_SYCL)
+    {
+        static const int sk_tc_env = [] {
+            const char* e = std::getenv("STRATA_V2_SK_TC");
+            return (e && e[0] == '0') ? 0 : 1;
+        }();
+        if (sk_tc_env && strata::ling32::gpu::g_tc_min_n == 0) {
+            strata::ling32::gpu::g_tc_min_n = 16;
+        }
+    }
+#endif
 
     reset();
     return true;
@@ -1567,10 +1594,17 @@ void V2Engine::run_linear_(const V2Matrix& mat, const float* x_f32, const void* 
                            int n, float* out_f32) {
     if (mat.use_rht) {
         const int8_t* s_out = model_->sign_for(mat.rows);
+#if !defined(STRATA_USE_SYCL)
+        strata::q4lite::gpu::odce8_dense_gemv_q8_planar(
+            static_cast<const uint8_t*>(mat.p), mat.code, mat.rows, mat.cols,
+            d_xq_, d_xs_, n,
+            d_rot_out_, mat.rows, false, stream_);
+#else
         strata::q4lite::gpu::odce8_dense_gemv_q8(
             static_cast<const uint8_t*>(mat.p), mat.code, mat.rows, mat.cols,
             static_cast<const strata::ling32::gpu::Q8Blk*>(x_q8), n,
             d_rot_out_, mat.rows, false, stream_);
+#endif
         strata::q4lite::gpu::odce8_rht_b256(d_rot_out_, s_out, out_f32, n, mat.rows, 1, stream_);
     } else if (mat.code == 8) {
         strata::ling32::gpu::gemv_sk(static_cast<const uint8_t*>(mat.p), 8, mat.rows, mat.cols,
@@ -1656,7 +1690,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
             const bool in_f32 = (n > 8) && in_rht && (lw.kv_a_proj.code == 4 || (a.q_lora_rank > 0 ? lw.q_a_proj.code == 4 : lw.q_proj.code == 4));
             if (in_rht) {
                 if (in_f32) strata::q4lite::gpu::odce8_rht_b256(d_x_, s_h, d_rot_in_, n, H, 0, stream_);
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
+#else
                 strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, n, H, stream_);
+#endif
             }
             run_linear_(lw.kv_a_proj, d_x_, q8_buf, in_f32 ? d_rot_in_ : nullptr, n, d_kva_);
             if (a.q_lora_rank > 0) {
@@ -1665,7 +1703,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 const bool qb_f32 = (n > 8) && lw.q_b_proj.use_rht && (lw.q_b_proj.code == 4);
                 if (lw.q_b_proj.use_rht) {
                     if (qb_f32) strata::q4lite::gpu::odce8_rht_b256(d_qa_, s_ql, d_rot_in_, n, a.q_lora_rank, 0, stream_);
+#if !defined(STRATA_USE_SYCL)
+                    strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_qa_, s_ql, d_xq_, d_xs_, n, a.q_lora_rank, stream_);
+#else
                     strata::q4lite::gpu::odce8_rht_b256_q8(d_qa_, s_ql, q8_buf, n, a.q_lora_rank, stream_);
+#endif
                 }
                 run_linear_(lw.q_b_proj, d_qa_, q8_buf, qb_f32 ? d_rot_in_ : nullptr, n, d_q_);
             } else {
@@ -1691,7 +1733,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
             const bool qkv_rht = lw.q_proj.use_rht || lw.k_proj.use_rht || lw.v_proj.use_rht ||
                                  (a.attn_gate && lw.attn_gate_proj.use_rht);
             if (qkv_rht) {
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
+#else
                 strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, n, H, stream_);
+#endif
             }
             run_linear_(lw.q_proj, d_x_, q8_buf, nullptr, n, d_q_);
             run_linear_(lw.k_proj, d_x_, q8_buf, nullptr, n, d_k_);
@@ -1731,7 +1777,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
 
         // Output projection
         if (lw.o_proj.use_rht) {
+#if !defined(STRATA_USE_SYCL)
+            strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_attn_, s_q, d_xq_, d_xs_, n, A_OUT, stream_);
+#else
             strata::q4lite::gpu::odce8_rht_b256_q8(d_attn_, s_q, q8_buf, n, A_OUT, stream_);
+#endif
         }
         run_linear_(lw.o_proj, d_attn_, q8_buf, nullptr, n, d_o_);
 
@@ -1778,6 +1828,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 const bool sgu_f32 = (n > 8) && (lw.sh_gate_proj.use_rht || lw.sh_up_proj.use_rht) &&
                                      (lw.sh_gate_proj.code == 4 || lw.sh_up_proj.code == 4);
                 if (sgu_f32) strata::q4lite::gpu::odce8_rht_b256(d_x_, s_h, d_rot_in_, n, H, 0, stream_);
+#if !defined(STRATA_USE_SYCL)
+                if (lw.sh_gate_proj.use_rht || lw.sh_up_proj.use_rht) {
+                    strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
+                }
+#endif
                 run_linear_(lw.sh_gate_proj, d_x_, q8_buf, sgu_f32 ? d_rot_in_ : nullptr, n, d_sh_gate_);
                 run_linear_(lw.sh_up_proj, d_x_, q8_buf, sgu_f32 ? d_rot_in_ : nullptr, n, d_sh_up_);
 #if defined(STRATA_USE_SYCL)
@@ -1789,7 +1844,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 const bool sdn_f32 = (n > 8) && lw.sh_down_proj.use_rht && (lw.sh_down_proj.code == 4);
                 if (lw.sh_down_proj.use_rht) {
                     if (sdn_f32) strata::q4lite::gpu::odce8_rht_b256(d_sh_act_, s_si, d_rot_in_, n, a.shared_intermediate_size, 0, stream_);
+#if !defined(STRATA_USE_SYCL)
+                    strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_sh_act_, s_si, d_xq_, d_xs_, n, a.shared_intermediate_size, stream_);
+#else
                     strata::q4lite::gpu::odce8_rht_b256_q8(d_sh_act_, s_si, q8_buf, n, a.shared_intermediate_size, stream_);
+#endif
                 }
                 run_linear_(lw.sh_down_proj, d_sh_act_, q8_buf, sdn_f32 ? d_rot_in_ : nullptr, n, d_o_);
 #if defined(STRATA_USE_SYCL)
@@ -1802,7 +1861,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
             // Share forward RHT across gate & up
             const bool gu_rht = lw.gate_proj.use_rht || lw.up_proj.use_rht;
             if (gu_rht) {
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
+#else
                 strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, n, H, stream_);
+#endif
             }
             static const bool fused_ffn = [] {
                 const char* e = std::getenv("STRATA_V2_FUSED_FFN_RHT");
@@ -1813,7 +1876,17 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 lw.gate_proj.bias == nullptr && lw.up_proj.bias == nullptr &&
                 (I % 256) == 0;
             if (can_fuse_ffn) {
-                // Skip both inverse RHTs + FP32 SwiGLU + forward RHT: fuse directly into Q8Blk!
+                // Skip both inverse RHTs + FP32 SwiGLU + forward RHT: fuse directly into planar x_q/x_sc!
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_dense_gemv_q8_planar(
+                    static_cast<const uint8_t*>(lw.gate_proj.p), lw.gate_proj.code, lw.gate_proj.rows, lw.gate_proj.cols,
+                    d_xq_, d_xs_, n, d_gate_, lw.gate_proj.rows, false, stream_);
+                strata::q4lite::gpu::odce8_dense_gemv_q8_planar(
+                    static_cast<const uint8_t*>(lw.up_proj.p), lw.up_proj.code, lw.up_proj.rows, lw.up_proj.cols,
+                    d_xq_, d_xs_, n, d_up_, lw.up_proj.rows, false, stream_);
+                strata::q4lite::gpu::odce8_v2_dense_act_rht_q8_planar(
+                    d_gate_, d_up_, s_i, d_xq_, d_xs_, n, I, act_type, stream_);
+#else
                 strata::q4lite::gpu::odce8_dense_gemv_q8(
                     static_cast<const uint8_t*>(lw.gate_proj.p), lw.gate_proj.code, lw.gate_proj.rows, lw.gate_proj.cols,
                     q8_buf, n, d_gate_, lw.gate_proj.rows, false, stream_);
@@ -1822,6 +1895,7 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                     q8_buf, n, d_up_, lw.up_proj.rows, false, stream_);
                 strata::q4lite::gpu::odce8_v2_dense_act_rht_q8(
                     d_gate_, d_up_, s_i, q8_buf, n, I, act_type, stream_);
+#endif
             } else {
                 run_linear_(lw.gate_proj, d_x_, q8_buf, nullptr, n, d_gate_);
                 run_linear_(lw.up_proj, d_x_, q8_buf, nullptr, n, d_up_);
@@ -1831,7 +1905,11 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 k_v2_act_mul_f32<<<(n * I + 255) / 256, 256, 0, stream_>>>(d_gate_, d_up_, d_act_, n * I, act_type);
 #endif
                 if (lw.down_proj.use_rht) {
+#if !defined(STRATA_USE_SYCL)
+                    strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_act_, s_i, d_xq_, d_xs_, n, I, stream_);
+#else
                     strata::q4lite::gpu::odce8_rht_b256_q8(d_act_, s_i, q8_buf, n, I, stream_);
+#endif
                 }
             }
             run_linear_(lw.down_proj, d_act_, q8_buf, nullptr, n, d_ffn_);
@@ -1851,7 +1929,16 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
     if (want_logits || want_argmax) {
         const float* h_last = d_h_ + static_cast<size_t>(n - 1) * H;
         strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
-        run_linear_(model_->lm_head, d_x_, nullptr, nullptr, 1, d_logits_);
+        if (model_->lm_head.use_rht) {
+            const int8_t* s_h = model_->sign_for(H);
+#if !defined(STRATA_USE_SYCL)
+            strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, 1, H, stream_);
+#else
+            auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
+            strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, 1, H, stream_);
+#endif
+        }
+        run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, 1, d_logits_);
         if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
 #if defined(STRATA_USE_SYCL)
             syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, vocab_, stream_);

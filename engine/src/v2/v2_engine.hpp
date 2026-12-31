@@ -116,6 +116,8 @@ private:
     float* d_ffn_ = nullptr;
     float* d_rot_in_ = nullptr;
     float* d_rot_out_ = nullptr;
+    int8_t* d_xq_ = nullptr;
+    float* d_xs_ = nullptr;
     void* d_q8_ = nullptr;
     float* d_logits_ = nullptr;
 

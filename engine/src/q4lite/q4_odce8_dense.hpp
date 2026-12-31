@@ -20,6 +20,11 @@ void odce8_dense_gemv_q8(const uint8_t* W, int code, int rows, int K,
                          const strata::ling32::gpu::Q8Blk* x_q8, int N,
                          float* out, int out_stride, bool accumulate, cudaStream_t s);
 
+// Planar Q8 Dense GEMV/GEMM (x_q: [N, K] int8, x_sc: [N, K/64] float32): 128-bit uint4 coalesced loads.
+void odce8_dense_gemv_q8_planar(const uint8_t* W, int code, int rows, int K,
+                                const int8_t* x_q, const float* x_sc, int N,
+                                float* out, int out_stride, bool accumulate, cudaStream_t s);
+
 // Runtime override for unit tests (`-1` auto/env, `0` force non-WMMA, `1` force WMMA when supported).
 void odce8_dense_set_wmma_override(int mode);
 bool odce8_dense_wmma_available(int device);
@@ -86,6 +91,12 @@ void odce8_v2_moe_act_rht_q8(
 void odce8_v2_dense_act_rht_q8(
     const float* gate_rot, const float* up_rot, const int8_t* signs_i,
     strata::ling32::gpu::Q8Blk* act_q8,
+    int N, int I, int act_type, cudaStream_t s);
+
+// Planar Dense variant: separate gate_rot [N, I] and up_rot [N, I] -> fused inv_rht -> SiLU/GeGLU -> fwd_rht -> planar x_q/x_sc.
+void odce8_v2_dense_act_rht_q8_planar(
+    const float* gate_rot, const float* up_rot, const int8_t* signs_i,
+    int8_t* x_q, float* x_sc,
     int N, int I, int act_type, cudaStream_t s);
 
 // Routed Down projection reading Section 4 expert slabs `[W_dn (H, moe_I)]`.

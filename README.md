@@ -93,19 +93,19 @@ Measured live with zero manual `STRATA_*` env vars (`T-030` / `v0.4.2`, 9-arch f
 
 > **T-030 Async PLE Prefetch & Compact `Q4_0` GPU Dequant (`v0.4.2`) + T-029/T-026 Verification:** Persistent `PleBgWorker`, compact `Q4_0` raw gather + parameterized GPU `k_ple_q4_0_dequant` (`72 B/row` H2D vs `512 B/row` FP32), `eng.hint_next(...)` in 2×/MTP prefill loops, and pageable double buffers + zero-event `ple_decode_host` for `N < 32` decode (`fc7208d`, **Tests A–T `ALL PASS`**, `EXACT_IDENTICAL` greedy parity) raise `e8p12` `pp512` to **`5,166` plain / `5,548 t/s` MTP**, `fast_mix` plain to **`5,135 t/s`**, `mix` plain to **`4,806 t/s`**, `ultra_lite` to **`4,662` plain / `3,122` MTP**, and `ultra` MTP to **`3,140 t/s`**. Automatic Windows WDDM VRAM headroom (`min(1920 MiB, 12% VRAM)`), Windows 16 GB MTP default chunk `512`, and auto-`--kv k8v4` at `--max-ctx >= 16384` remain ON with zero manual flags. Full audit: [`OctaQuanta/audits/t030_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t030_all7_strata_prefill.json) · [`OctaQuanta/audits/t029_all7_strata_prefill.json`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t029_all7_strata_prefill.json) · [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-031` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`.strata v2`, `T-035` / `v0.5.0`)
 
 **Hugging Face Repo:** [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) · **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache 2.0)
 
-Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, 1× RX 9070 XT 16 GB, `gfx1201`) with RDNA3/4 Dense INT8 WMMA (up to **`48.4 TFLOPS`**), `BK=16` tiled GQA prefill, fused Dense FFN (`k_odce8_v2_dense_act_rht_q8`), zero-LDS direct decode GEMV, persistent AutoTune v3 cache (`STRATA_V2_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`), **`5/5 graph_parity_64: True`**, and **zero Qwen4 `v1.1` MoE edits**. Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
+Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, 1× RX 9070 XT 16 GB, `gfx1201`) with `T-035` planar `uint4` RDNA3/4 Dense INT8 WMMA, 3-barrier warp-register `FWHT-256`, `BS=512` persistent pair-LUT QTIP decode (`dmode=5`), `S8_K` Tensor Core prefill, `BK=16` tiled GQA prefill, fused Dense FFN (`odce8_v2_dense_act_rht_q8_planar`), persistent AutoTune v4 cache (`STRATA_V2_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`), **`5/5 graph_parity_64: True`**, and **zero Qwen4 `v1.1` MoE edits**. Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
 
 | Variant (`.strata v2`) | Size (GiB) | WikiText-2 `60×512` PPL | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **`muse15_e8p12`** | **`9.11`** | `8.0740` | **`715.8`** | **`595.3`** | **`35.2`** |
-| **`muse15_s4k`** | `14.92` | **`6.7764`** *(beats Meta `6.8444`)* | `682.4` | `571.1` | `30.2` |
-| **`muse15_qtip30`** | `12.02` | `6.9520` | `638.5` | `544.8` | `20.8` |
-| **`muse15_qtip_mix`** | `11.33` | `7.0435` | `618.3` | `530.5` | `21.3` |
-| **`muse15_qtip25`** | `10.56` | `7.2505` | `580.5` | `518.1` | `22.0` |
+| **`muse15_e8p12`** | **`9.11`** | `8.0740` | **`980.7`** | **`804.2`** | **`35.2`** |
+| **`muse15_s4k`** | `14.92` | **`6.7764`** *(beats Meta `6.8444`)* | `921.0` | `725.5` | `29.9` |
+| **`muse15_qtip30`** | `12.02` | `6.9520` | `850.9` | `676.9` | `25.6` |
+| **`muse15_qtip_mix`** | `11.33` | `7.0435` | `788.3` | `656.9` | `25.0` |
+| **`muse15_qtip25`** | `10.56` | `7.2505` | `846.6` | `699.6` | `24.6` |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/benchmarks/muse15_quality_vs_size.png)
 

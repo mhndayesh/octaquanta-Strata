@@ -18,6 +18,9 @@ void odce8_rht_b256(const float* x, const int8_t* signs, float* y, int N, int di
 // Fused forward Block-256 RHT + Q8Blk quantization (eliminates global FP32 round-trip).
 void odce8_rht_b256_q8(const float* x, const int8_t* signs, strata::ling32::gpu::Q8Blk* out, int N, int dim, cudaStream_t s);
 
+// Fused forward Block-256 RHT + planar int8/fp32 scale quantization (optimal uint4 coalesced loads for Dense WMMA).
+void odce8_rht_b256_q8_planar(const float* x, const int8_t* signs, int8_t* x_q, float* x_sc, int N, int dim, cudaStream_t s);
+
 // Exact CPU reference implementation (stack float buf[256], zero heap allocation).
 void odce8_rht_b256_cpu(const float* x, const int8_t* signs, float* y, int N, int dim, int inv);
 
