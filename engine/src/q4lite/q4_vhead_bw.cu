@@ -420,7 +420,7 @@ __global__ void __launch_bounds__(128) k_bp_stage2_exact(
     __shared__ bool s_last;
 
     float best_v = -3.402823466e+38f;
-    int best_i = 0;
+    int best_i = 0x7fffffff;
 
     // CTA-uniform loop bound so all 4 warps hit every __syncthreads() together!
     const int stride = nb * 2;
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(128) k_bp_stage2_exact_gen(
     __shared__ bool s_last;
 
     float best_v = -3.402823466e+38f;
-    int best_i = 0;
+    int best_i = 0x7fffffff;
     const int stride = nb * 2;
     for (int base = b * 2; base < total; base += stride) {
         const int idx = base + rslot;

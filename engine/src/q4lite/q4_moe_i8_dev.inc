@@ -51,7 +51,7 @@ __device__ unsigned long long g_i8prof[32];
 #define P_END()
 #endif
 
-constexpr int tc8_ns(int mode) { return mode == 1 ? 1 : 2; }   // mode (g_pf_i8_*): 1 = one int8 slice, 2 = two slices (the default of the flag)
+__host__ __device__ constexpr int tc8_ns(int mode) { return mode == 1 ? 1 : 2; }   // mode (g_pf_i8_*): 1 = one int8 slice, 2 = two slices (the default of the flag)
 
 #if !defined(STRATA_USE_HIP)
 // The staged superblock of 64 rows, like TcStage / tc_stage_issue / tc_stage_row of the fp16 kernels but with an ODD row stride in words: the decode reads one byte a lane from 16 rows, and S1.5's 16-word rows
@@ -101,14 +101,14 @@ __device__ __forceinline__ const uint8_t* tc8_stage_row(const uint8_t* stage, co
     return stage + r * Tc8Stage<C, false>::kNw * 4 + (ua & 3);
 }
 template <int C, int NST = Q4I8_NST, bool CP16 = false>
-constexpr size_t tc8_smem_bytes(int ns, int tn) {
+__host__ __device__ constexpr size_t tc8_smem_bytes(int ns, int tn) {
     return NST * Tc8Stage<C, CP16>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + tab_bytes(C) + tn * 4;
 }
 
 // x [n_groups * 64] floats -> NS int8 slices q1 / q2 [n_groups * 64] and sc [n_groups] (x ~ sc * (q1 * 254 + q2), or sc * q1).  One warp per 64-group.
 #else   // HIP: no staging buffers (the weights are decoded from global memory); the epilogue tile Cb aliases the start of the area
 template <int C>
-constexpr size_t tc8_smem_bytes(int ns, int tn) {
+__host__ __device__ constexpr size_t tc8_smem_bytes(int ns, int tn) {
     const size_t main = kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + tab_bytes(C) + tn * 4;
     const size_t cb = static_cast<size_t>(tn) * kTcCl * 4;
     return main > cb ? main : cb;

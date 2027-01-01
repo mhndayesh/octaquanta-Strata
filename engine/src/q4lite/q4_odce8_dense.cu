@@ -10,6 +10,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -30,8 +31,8 @@ constexpr unsigned kFullD = 0xFFFFFFFFu;
 alignas(16) __constant__ uint32_t c_d_e8p12_tab[512];
 alignas(16) __constant__ uint2    c_d_e8p12_tab_x2[256];
 alignas(16) __constant__ int8_t   c_d_qtip_lut[256];
-__device__ uint16_t g_d_qtip25_pair_lut[8192];
-__device__ uint16_t g_d_qtip30_pair_lut[16384];
+alignas(16) __device__ uint16_t g_d_qtip25_pair_lut[8192];
+alignas(16) __device__ uint16_t g_d_qtip30_pair_lut[16384];
 
 std::mutex g_dense_init_mu;
 std::atomic<uint64_t> g_dense_init_mask{0};
@@ -85,30 +86,36 @@ __global__ void k_dense_cuda_imma_probe(int* out) {
 
 int dense_cuda_imma_arch(int dev) {
 #if !defined(STRATA_USE_HIP)
-    static int cache[64] = {};
+    static std::atomic<int> cache[64]{};
     if (dev < 0 || dev >= 64) return 0;
-    if (cache[dev] != 0) return cache[dev];
+    const int cached = cache[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached;
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return 0;
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
     const int arch = p.major * 10 + p.minor;
     if (arch < 75) {
-        cache[dev] = (arch > 0) ? arch : -1;
-        return cache[dev];
+        const int val = (arch > 0) ? arch : -1;
+        cache[dev].store(val, std::memory_order_release);
+        return val;
     }
-    int* d_flag = nullptr;
-    int h_flag = 0;
-    if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
-        k_dense_cuda_imma_probe<<<1, 1>>>(d_flag);
-        if (cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            (void)cudaGetLastError();
-            h_flag = 0;
-        }
-        (void)cudaFree(d_flag);
-    } else {
+    int cur = 0;
+    const bool have_cur = (cudaGetDevice(&cur) == cudaSuccess);
+    if (have_cur && dev != cur && cudaSetDevice(dev) != cudaSuccess) {
         (void)cudaGetLastError();
+        return 0;
     }
-    cache[dev] = (h_flag == 1) ? arch : -1;
-    return cache[dev];
+    cudaFuncAttributes attr{};
+    const cudaError_t ae = cudaFuncGetAttributes(&attr, k_dense_cuda_imma_probe);
+    if (ae != cudaSuccess) (void)cudaGetLastError();
+    if (have_cur && dev != cur) (void)cudaSetDevice(cur);
+    const bool compiled_ok = (ae == cudaSuccess) && (attr.binaryVersion >= 75) &&
+                             (attr.ptxVersion == 0 || attr.ptxVersion >= 75);
+    const int val = compiled_ok ? arch : -1;
+    cache[dev].store(val, std::memory_order_release);
+    return val;
 #else
     (void)dev;
     return 0;
@@ -147,7 +154,7 @@ __device__ __forceinline__ float d_div255(uint32_t u);
 __device__ __forceinline__ float d_warp_sum(float v);
 __device__ __forceinline__ int d_dp4a(int a, int b, int c);
 
-constexpr int dense_tab_u32(int C) { return C == 11 ? 512 : (C == 13 ? 64 : 1); }
+__host__ __device__ constexpr int dense_tab_u32(int C) { return C == 11 ? 512 : (C == 13 ? 64 : 1); }
 
 template <int C>
 __device__ __forceinline__ void dense_fill_tab(uint32_t* s_tab, int tid, int nt);
@@ -390,7 +397,7 @@ __device__ __forceinline__ void d_load_sb_and_unpack8(
         const uint8_t* blk, int lane, const void* s_lut, float& eff, uint32_t& w0, uint32_t& w1) {
     const int g = lane >> 3;
     constexpr float kSM = (C == 4) ? 0.5f : 1.0f;
-    const float d = __half2float(*reinterpret_cast<const half*>(blk));
+    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(d_ld16(blk))));
     eff = d * d_div255(static_cast<uint32_t>(blk[2 + g])) * kSM;
 
     if constexpr (C == 11) {
@@ -433,7 +440,7 @@ __device__ __forceinline__ void d_load_sb_and_unpack8(
 }
 
 template <int C, bool UseLdsPairLut>
-__host__ __device__ __forceinline__ constexpr size_t d_lut_bytes() {
+__host__ __device__ constexpr size_t d_lut_bytes() {
     return (C == 11) ? 0
          : (C == 12) ? (UseLdsPairLut ? (8192 * sizeof(uint16_t)) : 0)
          : (C == 13) ? (UseLdsPairLut ? (16384 * sizeof(uint16_t)) : 0)
@@ -990,17 +997,29 @@ void launch_dense_imma_cfg(const uint8_t* W, int rows, int K,
     constexpr size_t kLut = d_lut_bytes<C, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set[64]{};
+    static std::atomic<int> attr_state[64]{};
     if constexpr (kSmem > 48 * 1024) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+            int st = attr_state[dev].load(std::memory_order_relaxed);
+            if (st == 0) {
                 const cudaError_t ae = cudaFuncSetAttribute(
                     reinterpret_cast<const void*>(k_odce8_dense_imma_tiled<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
                     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
                 if (ae == cudaSuccess) {
-                    attr_set[dev].store(true, std::memory_order_relaxed);
+                    st = 1;
+                } else {
+                    (void)cudaGetLastError();
+                    st = -1;
                 }
+                attr_state[dev].store(st, std::memory_order_relaxed);
+            }
+            if (st < 0) {
+                if constexpr (UseLdsPairLut) {
+                    launch_dense_imma_cfg<C, BM, BN, WM_TILES, WN_TILES, false>(
+                        W, rows, K, x_q8, N, out, out_stride, accumulate, s);
+                }
+                return;
             }
         }
     }
@@ -1381,7 +1400,7 @@ __global__ void __launch_bounds__(BS) k_odce8_dense_gemv_q8(
         const uint8_t* __restrict__ W, int rows, int K,
         const strata::ling32::gpu::Q8Blk* __restrict__ x_q8, int N,
         float* __restrict__ out, int out_stride, int accumulate) {
-    __shared__ uint32_t s_tab[dense_tab_u32(C)];
+    __shared__ __align__(16) uint32_t s_tab[dense_tab_u32(C)];
     dense_fill_tab<C>(s_tab, threadIdx.x, BS);
 
     const int lane = threadIdx.x & 31;
@@ -1463,7 +1482,7 @@ __global__ void __launch_bounds__(256) k_odce8_dense_gemv_f32(
         const uint8_t* __restrict__ W, int rows, int K,
         const float* __restrict__ x, int N,
         float* __restrict__ out, int out_stride, int accumulate) {
-    __shared__ uint32_t s_tab[dense_tab_u32(C)];
+    __shared__ __align__(16) uint32_t s_tab[dense_tab_u32(C)];
     dense_fill_tab<C>(s_tab, threadIdx.x, 256);
 
     const int lane = threadIdx.x & 31;
@@ -2208,15 +2227,29 @@ void launch_dense_imma_cfg_planar(const uint8_t* W, int rows, int K,
     constexpr size_t kLut = d_lut_bytes<C, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set[64]{};
+    static std::atomic<int> attr_state[64]{};
     if constexpr (kSmem > 48 * 1024) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+            int st = attr_state[dev].load(std::memory_order_relaxed);
+            if (st == 0) {
                 const cudaError_t ae = cudaFuncSetAttribute(
                     reinterpret_cast<const void*>(k_odce8_dense_imma_tiled_planar<C, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
                     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
-                if (ae == cudaSuccess) attr_set[dev].store(true, std::memory_order_relaxed);
+                if (ae == cudaSuccess) {
+                    st = 1;
+                } else {
+                    (void)cudaGetLastError();
+                    st = -1;
+                }
+                attr_state[dev].store(st, std::memory_order_relaxed);
+            }
+            if (st < 0) {
+                if constexpr (UseLdsPairLut) {
+                    launch_dense_imma_cfg_planar<C, BM, BN, WM_TILES, WN_TILES, false>(
+                        W, rows, K, x_q, x_sc, N, out, out_stride, accumulate, s);
+                }
+                return;
             }
         }
     }
@@ -2372,17 +2405,23 @@ float bench_one_dense_decode_planar(const uint8_t* W, int rows, int K,
             }
         }
     };
+    (void)cudaGetLastError();
     launch();
     launch();
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
     cudaEventRecord(ev0, s);
     for (int i = 0; i < 12; ++i) launch();
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     cudaEventRecord(ev1, s);
-    cudaEventSynchronize(ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
     float ms = 1e9f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
+    if (!sync_ok || cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ms = 1e9f;
+    }
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     return ms;
@@ -2409,16 +2448,22 @@ float bench_one_dense_prefill_planar(const uint8_t* W, int rows, int K,
             }
         }
     };
+    (void)cudaGetLastError();
     launch();
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
     cudaEventRecord(ev0, s);
     for (int i = 0; i < 4; ++i) launch();
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     cudaEventRecord(ev1, s);
-    cudaEventSynchronize(ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
     float ms = 1e9f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
+    if (!sync_ok || cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ms = 1e9f;
+    }
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     return ms;
@@ -2709,16 +2754,22 @@ float bench_one_dense_decode(const uint8_t* W, int rows, int K, const strata::li
             }
         }
     };
+    (void)cudaGetLastError();
     launch();
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
     cudaEventRecord(ev0, s);
     for (int i = 0; i < 6; ++i) launch();
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     cudaEventRecord(ev1, s);
-    cudaEventSynchronize(ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
     float ms = 1e9f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
+    if (!sync_ok || cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ms = 1e9f;
+    }
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     return ms;
@@ -2744,16 +2795,22 @@ float bench_one_dense_prefill(const uint8_t* W, int rows, int K, const strata::l
             }
         }
     };
+    (void)cudaGetLastError();
     launch();
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
     cudaEventRecord(ev0, s);
     for (int i = 0; i < 4; ++i) launch();
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     cudaEventRecord(ev1, s);
-    cudaEventSynchronize(ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
     float ms = 1e9f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
+    if (!sync_ok || cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ms = 1e9f;
+    }
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     return ms;
@@ -2828,16 +2885,17 @@ void launch_f32_code(const uint8_t* W, int rows, int K,
 }  // namespace
 
 bool dense_odce8_init(int device) {
-    const int dbit = (device >= 0 ? device : 0) & 63;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) return false;
+    const int target = (device >= 0) ? device : cur;
+    const int dbit = target & 63;
     const uint64_t bit = 1ull << dbit;
     if (g_dense_init_mask.load(std::memory_order_acquire) & bit) return true;
 
     std::lock_guard<std::mutex> lk(g_dense_init_mu);
     if (g_dense_init_mask.load(std::memory_order_relaxed) & bit) return true;
 
-    int cur = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) return false;
-    if (device >= 0 && device != cur && cudaSetDevice(device) != cudaSuccess) return false;
+    if (target != cur && cudaSetDevice(target) != cudaSuccess) return false;
 
     uint8_t cb12[2048], par12[256];
     build_e8p12_codebook(cb12, par12);
@@ -2873,7 +2931,8 @@ bool dense_odce8_init(int device) {
         cudaMemcpyToSymbol(g_d_qtip25_pair_lut, h_p25, sizeof(h_p25)) == cudaSuccess &&
         cudaMemcpyToSymbol(g_d_qtip30_pair_lut, h_p30, sizeof(h_p30)) == cudaSuccess;
 
-    if (device >= 0 && device != cur) cudaSetDevice(cur);
+    if (ok) (void)dense_cuda_imma_arch(target);
+    if (target != cur) cudaSetDevice(cur);
     if (ok) g_dense_init_mask.fetch_or(bit, std::memory_order_release);
     return ok;
 }
@@ -2966,6 +3025,19 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
     }
 
     // Cache miss: run fast micro-benchmark (~200-500 ms) using bounded planar scratch buffers
+    struct AutoTuneDevGuard {
+        int prev = 0;
+        bool switched = false;
+        explicit AutoTuneDevGuard(int target) {
+            if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+                switched = (cudaSetDevice(target) == cudaSuccess);
+            }
+        }
+        ~AutoTuneDevGuard() {
+            if (switched) (void)cudaSetDevice(prev);
+        }
+    } dev_guard(device);
+
     const int rows = ((std::min(std::max(H, 2048), 6656) + 255) & ~255);
     const int K = rows;
     const int N = 512;
@@ -2995,6 +3067,13 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
     }
     cudaMemsetAsync(d_xq, 0x01, xq_bytes, s);
     cudaMemsetAsync(d_xs, 0x00, xs_bytes, s);
+    std::vector<uint32_t> h_rand(w_bytes / 4);
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = 0; i < h_rand.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_rand[i] = rng;
+    }
+    cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
     for (int wi = 0; wi < 8; ++wi) {
         k_odce8_dense_gemv_q8_nolut_planar<4, 1><<<(rows + 3) / 4, 128, 0, s>>>(d_w, rows, K, d_xq, d_xs, d_out, 0);
     }
@@ -3004,14 +3083,6 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
     cudaEventCreate(&t0);
     cudaEventCreate(&t1);
     cudaEventRecord(t0, s);
-
-    std::vector<uint32_t> h_rand(w_bytes / 4);
-    uint32_t rng = 0x9E3779B9u;
-    for (size_t i = 0; i < h_rand.size(); ++i) {
-        rng = rng * 1664525u + 1013904223u;
-        h_rand[i] = rng;
-    }
-    cudaMemcpyAsync(d_w, h_rand.data(), h_rand.size() * 4, cudaMemcpyHostToDevice, s);
 
     const bool use_amd_wmma = dense_wmma_enabled(device);
     const bool use_cuda_imma = dense_cuda_imma_enabled(device);
@@ -3388,7 +3459,7 @@ __global__ void __launch_bounds__(256) k_odce8_v2_moe_gu_q8(
     const V2ExpertDesc desc = descs[eid];
     if (desc.gu_code != C) return;
 
-    __shared__ uint32_t s_tab[dense_tab_u32(C)];
+    __shared__ __align__(16) uint32_t s_tab[dense_tab_u32(C)];
     dense_fill_tab<C>(s_tab, threadIdx.x, 256);
 
     const int lane = threadIdx.x & 31;
@@ -3443,7 +3514,7 @@ __global__ void __launch_bounds__(256) k_odce8_v2_moe_dn_q8(
     const V2ExpertDesc desc = descs[eid];
     if (desc.dn_code != C) return;
 
-    __shared__ uint32_t s_tab[dense_tab_u32(C)];
+    __shared__ __align__(16) uint32_t s_tab[dense_tab_u32(C)];
     dense_fill_tab<C>(s_tab, threadIdx.x, 256);
 
     const int lane = threadIdx.x & 31;

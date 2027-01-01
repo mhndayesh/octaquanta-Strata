@@ -2146,7 +2146,7 @@ bool V2Engine::forward(const int* ids_host, int n, float* logits_out, std::strin
                 forward_body_(d_ids_, 1, false, true, true);
                 const cudaError_t cap_e = cudaStreamEndCapture(stream_, &decode_graph_);
                 if (cap_e == cudaSuccess && decode_graph_ != nullptr) {
-                    const cudaError_t inst = cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, nullptr, nullptr, 0);
+                    const cudaError_t inst = cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, 0);
                     if (inst != cudaSuccess) {
                         std::fprintf(stderr, "strata-v2: note: graph instantiate failed (%s), falling back to eager\n",
                                      cudaGetErrorString(inst));

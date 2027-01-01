@@ -121,7 +121,7 @@ __constant__ uint32_t c_trit_tab[512];
 alignas(16) __constant__ uint32_t c_e8p12_tab[512];
 __constant__ uint8_t  c_e8p12_par[256];
 alignas(16) __constant__ int8_t   c_qtip_lut[256];
-__device__ uint16_t g_qtip25_pair_lut[8192];
+alignas(16) __device__ uint16_t g_qtip25_pair_lut[8192];
 __device__ uint32_t g_trit_tab[512];
 __constant__ int c_use_const_lut;
 
@@ -131,8 +131,8 @@ int lut_mode() {
     return m;
 }
 
-constexpr size_t tab_bytes(int C) { return (C == 1 || C == 7 || C == 11) ? 2048 : ((C == 12 || C == 13) ? 256 : 0); }
-constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : ((C == 12 || C == 13) ? 64 : 1); }
+__host__ __device__ constexpr size_t tab_bytes(int C) { return (C == 1 || C == 7 || C == 11) ? 2048 : ((C == 12 || C == 13) ? 256 : 0); }
+__host__ __device__ constexpr int tab_u32(int C) { return (C == 1 || C == 7 || C == 11) ? 512 : ((C == 12 || C == 13) ? 64 : 1); }
 
 template <int C, int L = 0>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
@@ -328,7 +328,8 @@ __device__ __forceinline__ void odce8_unpack_p5_lane(const uint8_t* __restrict__
          (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q7))) << 24);
 }
 
-static unsigned long long* g_hot_stats_dev[64] = {};
+static std::mutex g_hot_stats_mu;
+static std::atomic<unsigned long long*> g_hot_stats_dev[64]{};
 static bool hot_stats_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_ODCE8_HOT_STATS"); return e && e[0] == '1'; }();
     return on;
@@ -336,15 +337,28 @@ static bool hot_stats_on() {
 static unsigned long long* ensure_hot_stats_dev(int dev) {
     if (!hot_stats_on()) return nullptr;
     const int slot = dev & 63;
-    if (!g_hot_stats_dev[slot]) {
-        if (cudaMalloc(reinterpret_cast<void**>(&g_hot_stats_dev[slot]), 2 * sizeof(unsigned long long)) == cudaSuccess) {
-            cudaMemset(g_hot_stats_dev[slot], 0, 2 * sizeof(unsigned long long));
-        } else {
-            (void)cudaGetLastError();
-            g_hot_stats_dev[slot] = nullptr;
-        }
+    unsigned long long* p = g_hot_stats_dev[slot].load(std::memory_order_acquire);
+    if (p) return p;
+    std::lock_guard<std::mutex> lk(g_hot_stats_mu);
+    p = g_hot_stats_dev[slot].load(std::memory_order_relaxed);
+    if (p) return p;
+    int cur = 0;
+    const bool have_cur = (cudaGetDevice(&cur) == cudaSuccess);
+    if (dev >= 0 && have_cur && dev != cur && cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
     }
-    return g_hot_stats_dev[slot];
+    if (cudaMalloc(reinterpret_cast<void**>(&p), 2 * sizeof(unsigned long long)) == cudaSuccess) {
+        if (cudaMemset(p, 0, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        g_hot_stats_dev[slot].store(p, std::memory_order_release);
+    } else {
+        (void)cudaGetLastError();
+        p = nullptr;
+    }
+    if (dev >= 0 && have_cur && dev != cur) (void)cudaSetDevice(cur);
+    return p;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
@@ -1042,8 +1056,8 @@ __global__ void __launch_bounds__(256) k_grouped_rdna2_q8_t32(const uint8_t* __r
                 for (int t = 0; t < cnt; ++t) {
                     const int x0 = static_cast<int>(s_q[t][lane * 2 + 0]);
                     const int x1 = static_cast<int>(s_q[t][lane * 2 + 1]);
-                    const int is0 = __dp4a(static_cast<int>(q0.y), x1, __dp4a(static_cast<int>(q0.x), x0, 0));
-                    const int is1 = __dp4a(static_cast<int>(q1.y), x1, __dp4a(static_cast<int>(q1.x), x0, 0));
+                    const int is0 = q4_dp4a(static_cast<int>(q0.y), x1, q4_dp4a(static_cast<int>(q0.x), x0, 0));
+                    const int is1 = q4_dp4a(static_cast<int>(q1.y), x1, q4_dp4a(static_cast<int>(q1.x), x0, 0));
                     const float xs = s_sc[t][g];
                     acc0[t] = fmaf(eff0 * xs, static_cast<float>(is0), acc0[t]);
                     acc1[t] = fmaf(eff1 * xs, static_cast<float>(is1), acc1[t]);
@@ -1094,9 +1108,9 @@ __device__ __forceinline__ const uint8_t* tc_stage_row(const uint8_t* stage, con
     return stage + r * TcStage<C>::kNw * 4 + (ua & 3);
 }
 #endif   // !STRATA_USE_HIP
-constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
+__host__ __device__ constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
 template <int C>
-constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
+__host__ __device__ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 #if defined(STRATA_USE_HIP)
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
     return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + tab_bytes(C) + tn * 4 + vx;
@@ -1538,12 +1552,25 @@ const uint64_t* odce8_lut_ensure(int dev) {
     std::lock_guard<std::mutex> lk(g_mu);
     p = g_odce8_2b_lut_dev[slot].load(std::memory_order_relaxed);
     if (p) return p;
-    if (cudaMalloc(&p, 65536ull * sizeof(uint64_t)) != cudaSuccess) return nullptr;
-    k_init_odce8_2b_lut<<<256, 256>>>(p);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        (void)cudaFree(p);
+    int cur = 0;
+    const bool have_cur = (cudaGetDevice(&cur) == cudaSuccess);
+    if (dev >= 0 && have_cur && dev != cur && cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return nullptr;
     }
+    if (cudaMalloc(&p, 65536ull * sizeof(uint64_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (dev >= 0 && have_cur && dev != cur) (void)cudaSetDevice(cur);
+        return nullptr;
+    }
+    k_init_odce8_2b_lut<<<256, 256>>>(p);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(p);
+        if (dev >= 0 && have_cur && dev != cur) (void)cudaSetDevice(cur);
+        return nullptr;
+    }
+    if (dev >= 0 && have_cur && dev != cur) (void)cudaSetDevice(cur);
     g_odce8_2b_lut_dev[slot].store(p, std::memory_order_release);
     return p;
 }
@@ -1628,6 +1655,7 @@ bool moe_init(int device) {
         }
     }
     if (ok) (void)odce8_lut_ensure(dev);
+    if (ok && hot_stats_on()) (void)ensure_hot_stats_dev(dev);
     if (ok && arch::monomoe_on(dev)) monomoe_swapab_init(dev);
     if (device >= 0 && device != cur) cudaSetDevice(cur);
     return ok;
@@ -2107,22 +2135,33 @@ void odce8_3b_predecode_p5(const uint8_t* wbase, int rows, int K, uint8_t* out_p
 
 void odce8_hot_stats_reset(int device) {
     if (!hot_stats_on()) return;
-    if (cudaSetDevice(device) != cudaSuccess) return;
-    if (unsigned long long* p = ensure_hot_stats_dev(device)) cudaMemset(p, 0, 2 * sizeof(unsigned long long));
+    int cur = 0;
+    const bool have_cur = (cudaGetDevice(&cur) == cudaSuccess);
+    if (device >= 0 && have_cur && device != cur && cudaSetDevice(device) != cudaSuccess) return;
+    if (unsigned long long* p = ensure_hot_stats_dev(device)) {
+        if (cudaMemset(p, 0, 2 * sizeof(unsigned long long)) != cudaSuccess) (void)cudaGetLastError();
+    }
+    if (device >= 0 && have_cur && device != cur) (void)cudaSetDevice(cur);
 }
 
 void odce8_hot_stats_print(int device) {
     if (!hot_stats_on()) return;
     const int slot = device & 63;
-    if (!g_hot_stats_dev[slot]) return;
-    if (cudaSetDevice(device) != cudaSuccess) return;
+    unsigned long long* p = g_hot_stats_dev[slot].load(std::memory_order_acquire);
+    if (!p) return;
+    int cur = 0;
+    const bool have_cur = (cudaGetDevice(&cur) == cudaSuccess);
+    if (device >= 0 && have_cur && device != cur && cudaSetDevice(device) != cudaSuccess) return;
     unsigned long long h[2] = {0, 0};
-    if (cudaMemcpy(h, g_hot_stats_dev[slot], sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess) {
+    if (cudaMemcpy(h, p, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess) {
         const unsigned long long tot = h[0] + h[1];
         const double pct = tot ? (100.0 * double(h[0]) / double(tot)) : 0.0;
         std::fprintf(stderr, "q4lite odce8 hot-cache stats (gpu%d): hits=%llu misses=%llu total=%llu (%.2f%% hit rate)\n",
                      device, h[0], h[1], tot, pct);
+    } else {
+        (void)cudaGetLastError();
     }
+    if (device >= 0 && have_cur && device != cur) (void)cudaSetDevice(cur);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
