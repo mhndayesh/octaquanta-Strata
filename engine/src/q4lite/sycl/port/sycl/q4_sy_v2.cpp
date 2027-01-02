@@ -79,6 +79,13 @@ inline uint32_t sy_qtip_hash(uint32_t u) {
     return h;
 }
 
+inline int sy_qtip_half_lut_i8(uint32_t idx, const int8_t* lut) {
+    const bool neg = (idx >= 128u);
+    const uint32_t j = neg ? (255u - idx) : idx;
+    const int v = static_cast<int>(lut[j]);
+    return neg ? -v : v;
+}
+
 template <int K>
 inline void sy_decode_qtip_8(const uint8_t* pl, int lane, const int8_t* lut, float out8[8]) {
     uint32_t e[6];
@@ -113,8 +120,8 @@ inline void sy_decode_qtip_8(const uint8_t* pl, int lane, const int8_t* lut, flo
     for (int s = 0; s < 4; ++s) {
         const uint32_t prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
         const uint32_t h = sy_qtip_hash((prev_s << K) | e[s + 2]);
-        out8[2 * s + 0] = static_cast<float>(lut[h & 0xFFu]);
-        out8[2 * s + 1] = static_cast<float>(lut[(h >> 8) & 0xFFu]);
+        out8[2 * s + 0] = static_cast<float>(sy_qtip_half_lut_i8(h & 0xFFu, lut));
+        out8[2 * s + 1] = static_cast<float>(sy_qtip_half_lut_i8((h >> 8) & 0xFFu, lut));
     }
 }
 

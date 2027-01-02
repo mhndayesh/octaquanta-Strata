@@ -203,6 +203,95 @@ __global__ void k_v2_inc_pos(int* __restrict__ d_pos, int delta) {
     if (threadIdx.x == 0 && blockIdx.x == 0) (*d_pos) += delta;
 }
 
+__global__ void __launch_bounds__(256) k_v2_batched_argmax_stage1(
+        const float* __restrict__ logits, int vocab, float scale, float cap,
+        float* __restrict__ out_val, int* __restrict__ out_idx) {
+    __shared__ float sm_val[8];
+    __shared__ int sm_idx[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int chunk = blockIdx.x;
+    const int tok = blockIdx.y;
+    const float* x = logits + static_cast<size_t>(tok) * vocab;
+    const int step = gridDim.x * 256;
+
+    float best_v = -3.402823466e+38f;
+    int best_i = 0;
+    for (int i = chunk * 256 + tid; i < vocab; i += step) {
+        float v = x[i] * scale;
+        if (cap > 0.0f) v = cap * tanhf(v / cap);
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(kFullWarp, best_v, o);
+        const int oi = __shfl_xor_sync(kFullWarp, best_i, o);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_val[warp] = best_v;
+        sm_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm_val[lane] : -3.402823466e+38f;
+        int idx = (lane < 8) ? sm_idx[lane] : 0;
+#pragma unroll
+        for (int o = 4; o >= 1; o >>= 1) {
+            const float ov = __shfl_xor_sync(kFullWarp, v, o);
+            const int oi = __shfl_xor_sync(kFullWarp, idx, o);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            const int off = tok * 64 + chunk;
+            out_val[off] = v;
+            out_idx[off] = idx;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(64) k_v2_batched_argmax_stage2(
+        const float* __restrict__ in_val, const int* __restrict__ in_idx,
+        int* __restrict__ out_argmax) {
+    __shared__ float sm_val[2];
+    __shared__ int sm_idx[2];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int tok = blockIdx.x;
+    const int off = tok * 64 + tid;
+    float v = in_val[off];
+    int idx = in_idx[off];
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(kFullWarp, v, o);
+        const int oi = __shfl_xor_sync(kFullWarp, idx, o);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_val[warp] = v;
+        sm_idx[warp] = idx;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const bool pick1 = (sm_val[1] > sm_val[0]) || (sm_val[1] == sm_val[0] && sm_idx[1] < sm_idx[0]);
+        out_argmax[tok] = pick1 ? sm_idx[1] : sm_idx[0];
+    }
+}
+
 __global__ void __launch_bounds__(256) k_v2_argmax_f32(const float* __restrict__ x, int n, int* __restrict__ out_idx) {
     __shared__ float sm_val[8];
     __shared__ int sm_idx[8];
@@ -632,6 +721,113 @@ __global__ void __launch_bounds__(256) k_v2_gqa_prefill_shared_kv_bk16(
     const int pos = (*d_pos) + tok;
     const int kv_len = pos + 1;
     const int kv_start = (sw > 0 && kv_len > sw) ? (kv_len - sw) : 0;
+
+    if (G > 8 && G <= 16) {
+        // Fast path for G in (8, 16] (e.g., Muse 1.5 G=16): 2 query heads per warp, KV read ONCE!
+        const int g_a = warp;
+        const int g_b = warp + 8;
+        const bool act_b = (g_b < G);
+        const int h_a = kvh * G + g_a;
+        const int h_b = kvh * G + g_b;
+        float q_a[4], q_b[4], o_a[4], o_b[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = j * 32 + lane;
+            q_a[j] = q[(static_cast<size_t>(tok) * nh + h_a) * 128 + i];
+            q_b[j] = act_b ? q[(static_cast<size_t>(tok) * nh + h_b) * 128 + i] : 0.0f;
+            o_a[j] = 0.0f;
+            o_b[j] = 0.0f;
+        }
+        float m_a = -3.402823466e+38f, l_a = 0.0f;
+        float m_b = -3.402823466e+38f, l_b = 0.0f;
+
+        for (int t0 = kv_start; t0 < kv_len; t0 += 16) {
+            const int tile_n = min(16, kv_len - t0);
+            for (int dt = warp; dt < tile_n; dt += 8) {
+                const int t = t0 + dt;
+                const int slot = (kv_cap > 0) ? (t % kv_cap) : t;
+                const size_t row = static_cast<size_t>(slot) * nkv + kvh;
+                if (kv_fmt == 0) {
+                    const uint2* kp = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(k_cache) + row * 128);
+                    const uint2* vp = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(v_cache) + row * 128);
+                    const uint2 rk = kp[lane];
+                    const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&rk.x));
+                    const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&rk.y));
+                    *reinterpret_cast<float4*>(sm_k[dt] + lane * 4) = make_float4(k0.x, k0.y, k1.x, k1.y);
+                    const uint2 rv = vp[lane];
+                    const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+                    const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+                    *reinterpret_cast<float4*>(sm_v[dt] + lane * 4) = make_float4(v0.x, v0.y, v1.x, v1.y);
+                } else {
+                    const float ksc = v2_half_to_f(k_scale[row]);
+                    const float vsc = v2_half_to_f(v_scale[row]);
+                    const uint32_t* kp = reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(k_cache) + row * 128);
+                    const uint32_t* vp = reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(v_cache) + row * 128);
+                    const uint32_t rk = kp[lane];
+                    *reinterpret_cast<float4*>(sm_k[dt] + lane * 4) = make_float4(
+                        static_cast<float>(static_cast<int8_t>(rk & 0xFFu)) * ksc,
+                        static_cast<float>(static_cast<int8_t>((rk >> 8) & 0xFFu)) * ksc,
+                        static_cast<float>(static_cast<int8_t>((rk >> 16) & 0xFFu)) * ksc,
+                        static_cast<float>(static_cast<int8_t>(rk >> 24)) * ksc);
+                    const uint32_t rv = vp[lane];
+                    *reinterpret_cast<float4*>(sm_v[dt] + lane * 4) = make_float4(
+                        static_cast<float>(static_cast<int8_t>(rv & 0xFFu)) * vsc,
+                        static_cast<float>(static_cast<int8_t>((rv >> 8) & 0xFFu)) * vsc,
+                        static_cast<float>(static_cast<int8_t>((rv >> 16) & 0xFFu)) * vsc,
+                        static_cast<float>(static_cast<int8_t>(rv >> 24)) * vsc);
+                }
+            }
+            __syncthreads();
+            for (int dt = 0; dt < tile_n; ++dt) {
+                const float* sk = sm_k[dt];
+                const float* sv = sm_v[dt];
+                float skv[4];
+                float dot_a = 0.0f, dot_b = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    skv[j] = sk[j * 32 + lane];
+                    dot_a = fmaf(q_a[j], skv[j], dot_a);
+                    dot_b = fmaf(q_b[j], skv[j], dot_b);
+                }
+                float sc_a = v2_warp_sum(dot_a) * attn_scale;
+                if (softcap > 0.0f) sc_a = softcap * tanhf(sc_a / softcap);
+                const float ma_new = fmaxf(m_a, sc_a);
+                const float aa = (l_a > 0.0f) ? expf(m_a - ma_new) : 0.0f;
+                const float pa = expf(sc_a - ma_new);
+                l_a = l_a * aa + pa;
+                m_a = ma_new;
+
+                float ab = 0.0f, pb = 0.0f;
+                if (act_b) {
+                    float sc_b = v2_warp_sum(dot_b) * attn_scale;
+                    if (softcap > 0.0f) sc_b = softcap * tanhf(sc_b / softcap);
+                    const float mb_new = fmaxf(m_b, sc_b);
+                    ab = (l_b > 0.0f) ? expf(m_b - mb_new) : 0.0f;
+                    pb = expf(sc_b - mb_new);
+                    l_b = l_b * ab + pb;
+                    m_b = mb_new;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float svv = sv[j * 32 + lane];
+                    o_a[j] = fmaf(pa, svv, o_a[j] * aa);
+                    if (act_b) o_b[j] = fmaf(pb, svv, o_b[j] * ab);
+                }
+            }
+            __syncthreads();
+        }
+        const float inv_la = (l_a > 0.0f) ? (1.0f / l_a) : 0.0f;
+        float* op_a = out + (static_cast<size_t>(tok) * nh + h_a) * 128;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) op_a[j * 32 + lane] = o_a[j] * inv_la;
+        if (act_b) {
+            const float inv_lb = (l_b > 0.0f) ? (1.0f / l_b) : 0.0f;
+            float* op_b = out + (static_cast<size_t>(tok) * nh + h_b) * 128;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) op_b[j * 32 + lane] = o_b[j] * inv_lb;
+        }
+        return;
+    }
 
     for (int g0 = 0; g0 < G; g0 += 8) {
         const int g = g0 + warp;
@@ -1438,6 +1634,8 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
     }
     d_pos_     = static_cast<int*>(alloc(sizeof(int), "d_pos"));
     d_argmax_  = static_cast<int*>(alloc(static_cast<size_t>(kMaxVerifyN) * sizeof(int), "d_argmax"));
+    d_argmax_val_tmp_ = static_cast<float*>(alloc(static_cast<size_t>(kMaxVerifyN) * 64 * sizeof(float), "d_argmax_val_tmp"));
+    d_argmax_idx_tmp_ = static_cast<int*>(alloc(static_cast<size_t>(kMaxVerifyN) * 64 * sizeof(int), "d_argmax_idx_tmp"));
     d_h_       = static_cast<float*>(alloc(static_cast<size_t>(N) * H * sizeof(float), "d_h"));
     d_x_       = static_cast<float*>(alloc(static_cast<size_t>(N) * H * sizeof(float), "d_x"));
     d_q_       = static_cast<float*>(alloc(static_cast<size_t>(N) * Q * sizeof(float), "d_q"));
@@ -1470,7 +1668,7 @@ bool V2Engine::init(V2Model& model, const V2EngineOptions& opts, std::string& er
     d_q8_      = alloc(q8_blocks * sizeof(strata::ling32::gpu::Q8Blk), "d_q8");
 #endif
     d_logits_  = static_cast<float*>(alloc(static_cast<size_t>(kMaxVerifyN) * static_cast<size_t>(vocab_) * sizeof(float), "d_logits"));
-    if (!d_ids_ || !d_pos_ || !d_argmax_ || !d_h_ || !d_x_ || !d_q_ || !d_k_ || !d_v_ ||
+    if (!d_ids_ || !d_pos_ || !d_argmax_ || !d_argmax_val_tmp_ || !d_argmax_idx_tmp_ || !d_h_ || !d_x_ || !d_q_ || !d_k_ || !d_v_ ||
         !d_attn_ || !d_o_ || !d_gate_ || !d_up_ || !d_act_ || !d_ffn_ ||
         !d_rot_in_ || !d_rot_out_ || !d_logits_ ||
 #if !defined(STRATA_USE_SYCL)
@@ -1729,8 +1927,17 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         const V2LayerWeights& lw = model_->layers[static_cast<size_t>(il)];
         const V2KvCache& kvc = kv_[static_cast<size_t>(il)];
 
-        // Pre-attention RMSNorm
-        strata::ling32::gpu::rmsnorm(d_h_, lw.input_norm, eps, d_x_, n, H, stream_);
+        // Pre-attention RMSNorm (+ fused forward RHT + planar Q8 for GQA all-RHT layers)
+#if !defined(STRATA_USE_SYCL)
+        const bool fuse_pre_attn_rht = !is_mla &&
+            lw.q_proj.use_rht && lw.k_proj.use_rht && lw.v_proj.use_rht &&
+            (!a.attn_gate || lw.attn_gate_proj.use_rht);
+#else
+        const bool fuse_pre_attn_rht = false;
+#endif
+        if (!fuse_pre_attn_rht) {
+            strata::ling32::gpu::rmsnorm(d_h_, lw.input_norm, eps, d_x_, n, H, stream_);
+        }
 
         if (is_mla) {
             const bool in_rht = lw.kv_a_proj.use_rht || (a.q_lora_rank > 0 ? lw.q_a_proj.use_rht : lw.q_proj.use_rht);
@@ -1779,7 +1986,12 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
             // Share forward RHT across Q, K, V (+ optional attn_gate_proj)
             const bool qkv_rht = lw.q_proj.use_rht || lw.k_proj.use_rht || lw.v_proj.use_rht ||
                                  (a.attn_gate && lw.attn_gate_proj.use_rht);
-            if (qkv_rht) {
+            if (fuse_pre_attn_rht) {
+#if !defined(STRATA_USE_SYCL)
+                strata::q4lite::gpu::odce8_rmsnorm_rht_b256_q8_planar(
+                    d_h_, lw.input_norm, eps, s_h, d_xq_, d_xs_, n, H, stream_);
+#endif
+            } else if (qkv_rht) {
 #if !defined(STRATA_USE_SYCL)
                 strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
 #else
@@ -1812,7 +2024,12 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
                 a.n_heads, a.n_kv_heads, a.head_dim, rope_dim, rp, eps,
                 attn_scale, a.attn_logit_softcap, sw, opts_.kv_format,
                 a.qk_norm, do_rope, stream_);
-            if (a.attn_gate) {
+#if !defined(STRATA_USE_SYCL)
+            const bool fuse_o_gate_rht = a.attn_gate && lw.o_proj.use_rht;
+#else
+            const bool fuse_o_gate_rht = false;
+#endif
+            if (a.attn_gate && !fuse_o_gate_rht) {
                 const int tot = n * Q;
 #if defined(STRATA_USE_SYCL)
                 syk::sigmoid_mul_inplace(d_attn_, d_attn_gate_, tot, stream_);
@@ -1825,7 +2042,12 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         // Output projection
         if (lw.o_proj.use_rht) {
 #if !defined(STRATA_USE_SYCL)
-            strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_attn_, s_q, d_xq_, d_xs_, n, A_OUT, stream_);
+            if (!is_mla && a.attn_gate) {
+                strata::q4lite::gpu::odce8_sigmoid_mul_rht_b256_q8_planar(
+                    d_attn_, d_attn_gate_, s_q, d_xq_, d_xs_, n, A_OUT, stream_);
+            } else {
+                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_attn_, s_q, d_xq_, d_xs_, n, A_OUT, stream_);
+            }
 #else
             strata::q4lite::gpu::odce8_rht_b256_q8(d_attn_, s_q, q8_buf, n, A_OUT, stream_);
 #endif
@@ -1835,15 +2057,26 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         if (a.post_norm && lw.post_attn_norm != nullptr) {
             strata::ling32::gpu::rmsnorm(d_o_, lw.post_attn_norm, post_eps, d_o_, n, H, stream_);
         }
-#if defined(STRATA_USE_SYCL)
-        syk::add_f32(d_h_, d_o_, n * H, stream_);
-#else
-        k_v2_add_f32<<<(n * H + 255) / 256, 256, 0, stream_>>>(d_h_, d_o_, n * H);
-#endif
-
-        // Pre-FFN RMSNorm
+        // Pre-FFN residual add + RMSNorm (+ fused forward RHT + planar Q8 for dense all-RHT layers)
         const float* ffn_norm = lw.pre_ffn_norm ? lw.pre_ffn_norm : lw.post_attn_norm;
-        strata::ling32::gpu::rmsnorm(d_h_, ffn_norm, eps, d_x_, n, H, stream_);
+#if !defined(STRATA_USE_SYCL)
+        const bool fuse_post_attn_ffn_rht = !lw.is_moe && lw.gate_proj.use_rht && lw.up_proj.use_rht;
+#else
+        const bool fuse_post_attn_ffn_rht = false;
+#endif
+        if (fuse_post_attn_ffn_rht) {
+#if !defined(STRATA_USE_SYCL)
+            strata::q4lite::gpu::odce8_add_rmsnorm_rht_b256_q8_planar(
+                d_h_, d_o_, ffn_norm, eps, s_h, d_xq_, d_xs_, n, H, stream_);
+#endif
+        } else {
+#if defined(STRATA_USE_SYCL)
+            syk::add_f32(d_h_, d_o_, n * H, stream_);
+#else
+            k_v2_add_f32<<<(n * H + 255) / 256, 256, 0, stream_>>>(d_h_, d_o_, n * H);
+#endif
+            strata::ling32::gpu::rmsnorm(d_h_, ffn_norm, eps, d_x_, n, H, stream_);
+        }
 
         if (lw.is_moe) {
 #if defined(STRATA_USE_SYCL)
@@ -1907,7 +2140,7 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
         } else {
             // Share forward RHT across gate & up
             const bool gu_rht = lw.gate_proj.use_rht || lw.up_proj.use_rht;
-            if (gu_rht) {
+            if (!fuse_post_attn_ffn_rht && gu_rht) {
 #if !defined(STRATA_USE_SYCL)
                 strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
 #else
@@ -1975,40 +2208,56 @@ bool V2Engine::forward_body_(const int* d_ids, int n, bool want_logits, bool wan
     // 3. Final norm + lm_head on LAST token only (when requested)
     if (want_logits || want_argmax) {
         const float* h_last = d_h_ + static_cast<size_t>(n - 1) * H;
-        strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
 #if !defined(STRATA_USE_SYCL)
         if (!want_logits && want_argmax && a.logit_scale > 0.0f && a.final_logit_softcap >= 0.0f &&
             vhead_bp_.valid() && vhead_sc_.arena != nullptr) {
+            strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
             strata::q4lite::gpu::bw_vhead_argmax_gen(vhead_bp_, vhead_sc_, d_x_, d_argmax_, stream_,
                                                      a.logit_scale, a.final_logit_softcap);
         } else
 #endif
         {
+#if !defined(STRATA_USE_SYCL)
             if (model_->lm_head.use_rht) {
                 const int8_t* s_h = model_->sign_for(H);
-#if !defined(STRATA_USE_SYCL)
-                strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, 1, H, stream_);
+                strata::q4lite::gpu::odce8_rmsnorm_rht_b256_q8_planar(
+                    h_last, model_->output_norm, eps, s_h, d_xq_, d_xs_, 1, H, stream_);
+            } else {
+                strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
+            }
+            run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, 1, d_logits_);
+            if (!want_logits && want_argmax) {
+                k_v2_batched_argmax_stage1<<<dim3(64, 1, 1), 256, 0, stream_>>>(
+                    d_logits_, vocab_, a.logit_scale, a.final_logit_softcap, d_argmax_val_tmp_, d_argmax_idx_tmp_);
+                k_v2_batched_argmax_stage2<<<1, 64, 0, stream_>>>(
+                    d_argmax_val_tmp_, d_argmax_idx_tmp_, d_argmax_);
+            } else {
+                if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
+                    k_v2_scale_softcap_f32<<<(vocab_ + 255) / 256, 256, 0, stream_>>>(
+                        d_logits_, a.logit_scale, a.final_logit_softcap, vocab_);
+                }
+                if (want_argmax) {
+                    k_v2_batched_argmax_stage1<<<dim3(64, 1, 1), 256, 0, stream_>>>(
+                        d_logits_, vocab_, 1.0f, 0.0f, d_argmax_val_tmp_, d_argmax_idx_tmp_);
+                    k_v2_batched_argmax_stage2<<<1, 64, 0, stream_>>>(
+                        d_argmax_val_tmp_, d_argmax_idx_tmp_, d_argmax_);
+                }
+            }
 #else
+            strata::ling32::gpu::rmsnorm(h_last, model_->output_norm, eps, d_x_, 1, H, stream_);
+            if (model_->lm_head.use_rht) {
+                const int8_t* s_h = model_->sign_for(H);
                 auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
                 strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, 1, H, stream_);
-#endif
             }
             run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, 1, d_logits_);
             if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
-#if defined(STRATA_USE_SYCL)
                 syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, vocab_, stream_);
-#else
-                k_v2_scale_softcap_f32<<<(vocab_ + 255) / 256, 256, 0, stream_>>>(
-                    d_logits_, a.logit_scale, a.final_logit_softcap, vocab_);
-#endif
             }
             if (want_argmax) {
-#if defined(STRATA_USE_SYCL)
                 syk::argmax_f32(d_logits_, vocab_, d_argmax_, stream_);
-#else
-                k_v2_argmax_f32<<<1, 256, 0, stream_>>>(d_logits_, vocab_, d_argmax_);
-#endif
             }
+#endif
         }
     }
 
@@ -2064,33 +2313,34 @@ bool V2Engine::verify_window_greedy(const int* ids_host, int n, int* argmax_out,
     const V2ArchSpec& a = model_->man.arch;
     const int H = a.hidden_size;
     const float eps = a.rms_norm_eps;
+#if !defined(STRATA_USE_SYCL)
+    if (model_->lm_head.use_rht) {
+        const int8_t* s_h = model_->sign_for(H);
+        strata::q4lite::gpu::odce8_rmsnorm_rht_b256_q8_planar(
+            d_h_, model_->output_norm, eps, s_h, d_xq_, d_xs_, n, H, stream_);
+    } else {
+        strata::ling32::gpu::rmsnorm(d_h_, model_->output_norm, eps, d_x_, n, H, stream_);
+    }
+    run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, n, d_logits_);
+    k_v2_batched_argmax_stage1<<<dim3(64, static_cast<unsigned>(n), 1), 256, 0, stream_>>>(
+        d_logits_, vocab_, a.logit_scale, a.final_logit_softcap, d_argmax_val_tmp_, d_argmax_idx_tmp_);
+    k_v2_batched_argmax_stage2<<<static_cast<unsigned>(n), 64, 0, stream_>>>(
+        d_argmax_val_tmp_, d_argmax_idx_tmp_, d_argmax_);
+#else
     strata::ling32::gpu::rmsnorm(d_h_, model_->output_norm, eps, d_x_, n, H, stream_);
     if (model_->lm_head.use_rht) {
         const int8_t* s_h = model_->sign_for(H);
-#if !defined(STRATA_USE_SYCL)
-        strata::q4lite::gpu::odce8_rht_b256_q8_planar(d_x_, s_h, d_xq_, d_xs_, n, H, stream_);
-#else
         auto* q8_buf = static_cast<strata::ling32::gpu::Q8Blk*>(d_q8_);
         strata::q4lite::gpu::odce8_rht_b256_q8(d_x_, s_h, q8_buf, n, H, stream_);
-#endif
     }
     run_linear_(model_->lm_head, d_x_, d_q8_, nullptr, n, d_logits_);
     if (a.logit_scale != 1.0f || a.final_logit_softcap > 0.0f) {
-#if defined(STRATA_USE_SYCL)
         syk::scale_softcap_f32(d_logits_, a.logit_scale, a.final_logit_softcap, n * vocab_, stream_);
-#else
-        k_v2_scale_softcap_f32<<<(n * vocab_ + 255) / 256, 256, 0, stream_>>>(
-            d_logits_, a.logit_scale, a.final_logit_softcap, n * vocab_);
-#endif
     }
     for (int i = 0; i < n; ++i) {
-#if defined(STRATA_USE_SYCL)
         syk::argmax_f32(d_logits_ + static_cast<size_t>(i) * vocab_, vocab_, d_argmax_ + i, stream_);
-#else
-        k_v2_argmax_f32<<<1, 256, 0, stream_>>>(
-            d_logits_ + static_cast<size_t>(i) * vocab_, vocab_, d_argmax_ + i);
-#endif
     }
+#endif
     if (cudaMemcpyAsync(argmax_out, d_argmax_, static_cast<size_t>(n) * sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
         cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "v2 verify D2H argmax failed";

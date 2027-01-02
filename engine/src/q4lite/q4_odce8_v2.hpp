@@ -21,6 +21,21 @@ void odce8_rht_b256_q8(const float* x, const int8_t* signs, strata::ling32::gpu:
 // Fused forward Block-256 RHT + planar int8/fp32 scale quantization (optimal uint4 coalesced loads for Dense WMMA).
 void odce8_rht_b256_q8_planar(const float* x, const int8_t* signs, int8_t* x_q, float* x_sc, int N, int dim, cudaStream_t s);
 
+// Fused RMSNorm + forward Block-256 RHT + planar Q8 quantization (saves 1 launch + 1 HBM roundtrip).
+void odce8_rmsnorm_rht_b256_q8_planar(
+    const float* h, const float* norm_w, float eps, const int8_t* signs,
+    int8_t* x_q, float* x_sc, int N, int dim, cudaStream_t s);
+
+// Fused residual add (h += delta in-place) + RMSNorm + forward Block-256 RHT + planar Q8 quantization.
+void odce8_add_rmsnorm_rht_b256_q8_planar(
+    float* h_inout, const float* delta, const float* norm_w, float eps, const int8_t* signs,
+    int8_t* x_q, float* x_sc, int N, int dim, cudaStream_t s);
+
+// Fused sigmoid-gate multiply (attn * sigmoid(gate)) + forward Block-256 RHT + planar Q8 quantization.
+void odce8_sigmoid_mul_rht_b256_q8_planar(
+    const float* attn, const float* gate, const int8_t* signs,
+    int8_t* x_q, float* x_sc, int N, int dim, cudaStream_t s);
+
 // Exact CPU reference implementation (stack float buf[256], zero heap allocation).
 void odce8_rht_b256_cpu(const float* x, const int8_t* signs, float* y, int N, int dim, int inv);
 

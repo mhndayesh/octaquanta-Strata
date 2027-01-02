@@ -108,6 +108,8 @@ private:
     uint8_t* h_embed_stage_ = nullptr;
     int* d_pos_ = nullptr;
     int* d_argmax_ = nullptr;
+    float* d_argmax_val_tmp_ = nullptr;
+    int* d_argmax_idx_tmp_ = nullptr;
     float* d_h_ = nullptr;
     float* d_x_ = nullptr;
     float* d_q_ = nullptr;

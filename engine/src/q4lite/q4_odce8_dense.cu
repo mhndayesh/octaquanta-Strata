@@ -1580,7 +1580,7 @@ struct DenseCodecTune {
 };
 
 static inline bool valid_dense_tune_fields(int dm, int blk, int dpl, int ppl, int wm, int pt) {
-    return dm >= 0 && dm <= 5 &&
+    return dm >= 0 && dm <= 7 &&
            blk >= 32 && blk <= 16384 &&
            (dpl == 0 || dpl == 1) &&
            (ppl == 0 || ppl == 1) &&
@@ -1736,6 +1736,139 @@ __global__ void __launch_bounds__(512) k_odce8_dense_gemv_q8_persist512_planar(
     }
 }
 
+// 100% odd-symmetric half of kQtipGaussLutI8[0..127] packed as 1 uint32_t per lane (0 B LDS, 0 bank conflicts).
+__device__ __forceinline__ uint32_t d_qtip_half_lut_word(int lane) {
+    static constexpr uint32_t kHalf[32] = {
+        0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
+        0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
+        0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
+        0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
+    };
+    return kHalf[lane & 31];
+}
+
+__device__ __forceinline__ uint32_t d_shfl_u32_w32(uint32_t v, int src_lane) {
+#if defined(STRATA_USE_HIP)
+    return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane, 32);
+#endif
+}
+
+__device__ __forceinline__ uint32_t d_qtip_reglut_byte(uint32_t lut_reg, uint32_t idx) {
+    const uint32_t flip = idx & 0x80u;
+    const uint32_t i7 = flip ? (255u - idx) : idx;
+    const uint32_t w = d_shfl_u32_w32(lut_reg, static_cast<int>(i7 >> 2));
+    const int sv = static_cast<int>(static_cast<int8_t>((w >> ((i7 & 3u) * 8u)) & 0xFFu));
+    return static_cast<uint32_t>(static_cast<uint8_t>(flip ? -sv : sv));
+}
+
+template <int K>
+__device__ __forceinline__ void d_qtip_decode_lane_reglut_i8(
+        const uint8_t* pl, int lane, uint32_t lut_reg, uint32_t& w0, uint32_t& w1) {
+    uint32_t e[6];
+    if constexpr (K == 5) {
+        uint32_t win;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint32_t w_lo = qtip_ld16(pl + h0 * 2) | (qtip_ld16(pl + h0 * 2 + 2) << 16);
+            if (sh <= 2) {
+                win = (w_lo >> sh) & 0x3FFFFFFFu;
+            } else {
+                const uint32_t w_hi = qtip_ld16(pl + h0 * 2 + 4);
+                win = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFFFFFFu;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        uint64_t win64;
+        if (lane == 0) {
+            const uint32_t u = qtip_ld16(pl) | (qtip_ld16(pl + 2) << 16);
+            win64 = static_cast<uint64_t>(u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint64_t raw =
+                static_cast<uint64_t>(qtip_ld16(pl + h0 * 2)) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 2)) << 16) |
+                (static_cast<uint64_t>(qtip_ld16(pl + h0 * 2 + 4)) << 32);
+            win64 = raw >> sh;
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = static_cast<uint32_t>((win64 >> (6 * i)) & 0x3FULL);
+    }
+    uint32_t lo = 0u, hi = 0u;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t u = (K == 6)
+            ? (((e[s] & 3u) << 12) | (e[s + 1] << 6) | e[s + 2])
+            : (((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2]);
+        const uint32_t h = qtip_hash_u(u);
+        const uint32_t b0 = d_qtip_reglut_byte(lut_reg, h & 0xFFu);
+        const uint32_t b1 = d_qtip_reglut_byte(lut_reg, (h >> 8) & 0xFFu);
+        if (s < 2) lo |= (b0 << (16 * s)) | (b1 << (16 * s + 8));
+        else       hi |= (b0 << (16 * (s - 2))) | (b1 << (16 * (s - 2) + 8));
+    }
+    w0 = lo;
+    w1 = hi;
+}
+
+template <int C, int RB>
+__global__ void __launch_bounds__(128) k_odce8_dense_gemv_q8_reglut_planar(
+        const uint8_t* __restrict__ W, int rows, int K,
+        const int8_t* __restrict__ x_q, const float* __restrict__ x_sc,
+        float* __restrict__ out, int accumulate) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + warp) * RB;
+    if (row0 >= rows) return;
+    const int g = lane >> 3;
+    const int nsb = K >> 8;
+    constexpr size_t kSbB = static_cast<size_t>(sb_bytes(C));
+    const size_t row_bytes = static_cast<size_t>(nsb) * kSbB;
+    const uint32_t lut_reg = d_qtip_half_lut_word(lane);
+    float acc[RB];
+#pragma unroll
+    for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+
+#pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int2 xq = *reinterpret_cast<const int2*>(x_q + sb * 256 + lane * 8);
+        const float xs = x_sc[sb * 4 + g];
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int row = row0 + r;
+            if (RB > 1 && row >= rows) continue;
+            const uint8_t* blk = W + static_cast<size_t>(row) * row_bytes + static_cast<size_t>(sb) * kSbB;
+            const float eff = __half2float(__ushort_as_half(static_cast<unsigned short>(d_ld16(blk)))) * d_div255(blk[2 + g]);
+            uint32_t w0, w1;
+            if constexpr (C == 12) {
+                d_qtip_decode_lane_reglut_i8<5>(blk + 6, lane, lut_reg, w0, w1);
+            } else {
+                d_qtip_decode_lane_reglut_i8<6>(blk + 6, lane, lut_reg, w0, w1);
+            }
+            int isum = d_dp4a(static_cast<int>(w0), xq.x, 0);
+            isum = d_dp4a(static_cast<int>(w1), xq.y, isum);
+            acc[r] = fmaf(eff * xs, static_cast<float>(isum), acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        const int row = row0 + r;
+        if (RB > 1 && row >= rows) continue;
+        const float v = d_warp_sum(acc[r]);
+        if (lane == 0) out[row] = accumulate ? (out[row] + v) : v;
+    }
+}
+
 template <int C, int NT>
 __global__ void __launch_bounds__(256) k_odce8_dense_gemv_q8_smalln_planar(
         const uint8_t* __restrict__ W, int rows, int K,
@@ -1751,6 +1884,7 @@ __global__ void __launch_bounds__(256) k_odce8_dense_gemv_q8_smalln_planar(
     const int ngrp = nsb * 4;
     constexpr size_t kSbB = static_cast<size_t>(sb_bytes(C));
     const uint8_t* wrow = W + static_cast<size_t>(row) * static_cast<size_t>(nsb) * kSbB;
+    const uint32_t lut_reg = (C == 12 || C == 13) ? d_qtip_half_lut_word(lane) : 0u;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
@@ -1758,13 +1892,21 @@ __global__ void __launch_bounds__(256) k_odce8_dense_gemv_q8_smalln_planar(
         const uint8_t* blk = wrow + static_cast<size_t>(sb) * kSbB;
         float eff;
         uint32_t w0, w1;
-        d_load_sb_and_unpack8<C, false>(blk, lane, nullptr, eff, w0, w1);
+        if constexpr (C == 12) {
+            eff = __half2float(__ushort_as_half(static_cast<unsigned short>(d_ld16(blk)))) * d_div255(blk[2 + g]);
+            d_qtip_decode_lane_reglut_i8<5>(blk + 6, lane, lut_reg, w0, w1);
+        } else if constexpr (C == 13) {
+            eff = __half2float(__ushort_as_half(static_cast<unsigned short>(d_ld16(blk)))) * d_div255(blk[2 + g]);
+            d_qtip_decode_lane_reglut_i8<6>(blk + 6, lane, lut_reg, w0, w1);
+        } else {
+            d_load_sb_and_unpack8<C, false>(blk, lane, nullptr, eff, w0, w1);
+        }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const int gt = t0 + t;
-            if (gt >= N) continue;
-            const int2 xq = *reinterpret_cast<const int2*>(x_q + static_cast<size_t>(gt) * K + sb * 256 + lane * 8);
-            const float xs = x_sc[static_cast<size_t>(gt) * ngrp + sb * 4 + g];
+            const int gtc = (gt < N) ? gt : (N - 1);
+            const int2 xq = *reinterpret_cast<const int2*>(x_q + static_cast<size_t>(gtc) * K + sb * 256 + lane * 8);
+            const float xs = x_sc[static_cast<size_t>(gtc) * ngrp + sb * 4 + g];
             int isum = d_dp4a(static_cast<int>(w0), xq.x, 0);
             isum = d_dp4a(static_cast<int>(w1), xq.y, isum);
             acc[t] = fmaf(eff * xs, static_cast<float>(isum), acc[t]);
@@ -1773,9 +1915,8 @@ __global__ void __launch_bounds__(256) k_odce8_dense_gemv_q8_smalln_planar(
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         const int gt = t0 + t;
-        if (gt >= N) continue;
         const float s = d_warp_sum(acc[t]);
-        if (lane == 0) {
+        if (lane == 0 && gt < N) {
             float& dst = out[static_cast<size_t>(gt) * out_stride + row];
             dst = accumulate ? (dst + s) : s;
         }
@@ -2324,12 +2465,26 @@ void launch_q8_planar_code(const uint8_t* W, int rows, int K,
     }
     if (N <= 1) {
         const int dmode = (dmode_env >= 0) ? dmode_env : eff_tc.decode_mode;
+        if (dmode == 6 || dmode == 7) {
+            if constexpr (C == 12 || C == 13) {
+                if (dmode == 6) {
+                    k_odce8_dense_gemv_q8_reglut_planar<C, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x_q, x_sc, out, accumulate);
+                } else {
+                    k_odce8_dense_gemv_q8_reglut_planar<C, 2><<<(rows + 7) / 8, 128, 0, s>>>(W, rows, K, x_q, x_sc, out, accumulate);
+                }
+                return;
+            }
+        }
         if (dmode == 5) {
             if constexpr (C == 12 || C == 13) {
-                const int max_b = (persist_blocks_env > 0) ? persist_blocks_env : eff_tc.decode_blocks;
-                const int nblk = std::min(max_b, (rows + 15) / 16);
-                constexpr size_t kSmem = d_lut_bytes<C, true>();
-                k_odce8_dense_gemv_q8_persist512_planar<C><<<nblk, 512, kSmem, s>>>(W, rows, K, x_q, x_sc, out, accumulate);
+                if (rows >= 1024) {
+                    const int max_b = (persist_blocks_env > 0) ? persist_blocks_env : eff_tc.decode_blocks;
+                    const int nblk = std::min(max_b, (rows + 15) / 16);
+                    constexpr size_t kSmem = d_lut_bytes<C, true>();
+                    k_odce8_dense_gemv_q8_persist512_planar<C><<<nblk, 512, kSmem, s>>>(W, rows, K, x_q, x_sc, out, accumulate);
+                    return;
+                }
+                k_odce8_dense_gemv_q8_reglut_planar<C, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x_q, x_sc, out, accumulate);
                 return;
             }
         }
@@ -2375,7 +2530,12 @@ float bench_one_dense_decode_planar(const uint8_t* W, int rows, int K,
                                     const int8_t* x_q, const float* x_sc,
                                     float* out, int dmode, int blocks, int pairlut, cudaStream_t s) {
     auto launch = [&]() {
-        if (dmode == 5 && (C == 12 || C == 13)) {
+        if ((dmode == 6 || dmode == 7) && (C == 12 || C == 13)) {
+            if constexpr (C == 12 || C == 13) {
+                if (dmode == 6) k_odce8_dense_gemv_q8_reglut_planar<C, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x_q, x_sc, out, 0);
+                else            k_odce8_dense_gemv_q8_reglut_planar<C, 2><<<(rows + 7) / 8, 128, 0, s>>>(W, rows, K, x_q, x_sc, out, 0);
+            }
+        } else if (dmode == 5 && (C == 12 || C == 13)) {
             if constexpr (C == 12 || C == 13) {
                 const int nblk = std::min(blocks, (rows + 15) / 16);
                 constexpr size_t kSmem = d_lut_bytes<C, true>();
@@ -2494,6 +2654,8 @@ DenseCodecTune autotune_codec_gpu_planar(const uint8_t* W, int rows, int K,
         try_dec(5, b2, 1);
         try_dec(5, b4, 1);
         if constexpr (C == 12) try_dec(5, b8, 1);
+        try_dec(6, b4, 0);
+        try_dec(7, b4, 0);
     } else {
         try_dec(2, b8, 0);
     }
@@ -2976,7 +3138,7 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
 
     const std::string cdir = octaquanta_cache_dir();
     char fname[160];
-    std::snprintf(fname, sizeof(fname), "strata_v2_v4_%s_cu%d_m%u_h%d_i%d.cfg", arch.c_str(), cu_count, code_mask, H, I);
+    std::snprintf(fname, sizeof(fname), "strata_v2_v5_%s_cu%d_m%u_h%d_i%d.cfg", arch.c_str(), cu_count, code_mask, H, I);
     const std::filesystem::path cpath = std::filesystem::path(cdir) / fname;
 
     // Try loading cached profile (< 1 ms)
@@ -2992,7 +3154,7 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         for (int c = 0; c < 16; ++c) tmp[c] = default_dense_tune(c, cu_count);
         while (std::getline(ifs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line == "schema=4") { ok_hdr = true; continue; }
+            if (line == "schema=5") { ok_hdr = true; continue; }
             if (line == ("gpu_arch=" + arch)) { ok_arch = true; continue; }
             if (line == ("cu_count=" + std::to_string(cu_count))) { ok_cu = true; continue; }
             if (line == ("code_mask=" + std::to_string(code_mask))) { ok_mask = true; continue; }
@@ -3118,7 +3280,7 @@ void odce8_dense_autotune_or_load(int device, uint32_t code_mask, int H, int I, 
         {
             std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
             if (ofs) {
-                ofs << "schema=4\n"
+                ofs << "schema=5\n"
                     << "gpu_arch=" << arch << "\n"
                     << "cu_count=" << cu_count << "\n"
                     << "code_mask=" << code_mask << "\n";

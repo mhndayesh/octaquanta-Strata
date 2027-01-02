@@ -339,8 +339,8 @@ kernel void v2_sk_gemm_f32(device const uchar* W [[buffer(0)]],
                            uint2 gid [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint sgid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sa[32][64];
-    threadgroup float sb[32][64];
+    threadgroup float sa[32][68];
+    threadgroup float sb[32][68];
     const int r_base = int(gid.x) * 32;
     const int t_base = int(gid.y) * 32;
     const int nsb = K >> 8;
@@ -385,9 +385,9 @@ kernel void v2_sk_gemm_f32(device const uchar* W [[buffer(0)]],
             for (int kk = 0; kk < 64; kk += 8) {
                 simdgroup_float8x8 ma[2], mb[2];
                 for (int mi = 0; mi < 2; ++mi)
-                    simdgroup_load(ma[mi], &sa[wm * 16 + mi * 8][kk], 64);
+                    simdgroup_load(ma[mi], &sa[wm * 16 + mi * 8][kk], 68);
                 for (int ni = 0; ni < 2; ++ni)
-                    simdgroup_load(mb[ni], &sb[wn * 16 + ni * 8][kk], 64, 0, true);
+                    simdgroup_load(mb[ni], &sb[wn * 16 + ni * 8][kk], 68, 0, true);
                 for (int mi = 0; mi < 2; ++mi)
                     for (int ni = 0; ni < 2; ++ni)
                         simdgroup_multiply_accumulate(acc[mi][ni], ma[mi], mb[ni], acc[mi][ni]);

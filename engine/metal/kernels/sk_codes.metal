@@ -693,6 +693,21 @@ inline uint qtip_hash_u_msl(uint u) {
     return h;
 }
 
+constant uint SK_QTIP_HALF_LUT_U32[32] = {
+    0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
+    0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
+    0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
+    0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
+};
+
+inline int sk_qtip_reglut_i8(uint idx, uint reg_word) {
+    const bool neg = (idx >= 128u);
+    const uint j = neg ? (255u - idx) : idx;
+    const uint w = simd_shuffle(reg_word, ushort(j >> 2));
+    const int v = int(char((w >> ((j & 3u) * 8u)) & 0xFFu));
+    return neg ? -v : v;
+}
+
 template <int K>
 inline void qtip_decode_lane_f(device const uchar* pl, int lane, thread float* out8) {
     uint e[6];
@@ -740,6 +755,58 @@ inline void qtip_decode_lane_f(device const uchar* pl, int lane, thread float* o
         const uint h = qtip_hash_u_msl(u);
         out8[2 * s + 0] = float(QTIP_LUT[h & 0xFFu]);
         out8[2 * s + 1] = float(QTIP_LUT[(h >> 8) & 0xFFu]);
+    }
+}
+
+// Simdgroup-uniform variant ONLY: simd_lane MUST be thread_index_in_simdgroup and all 32 lanes active.
+template <int K>
+inline void qtip_decode_lane_reglut_f(device const uchar* pl, uint simd_lane, uint reg_word, thread float* out8) {
+    const int lane = int(simd_lane);
+    uint e[6];
+    if (K == 5) {
+        uint win;
+        if (lane == 0) {
+            const uint u = uint(*(device const ushort*)(pl)) | (uint(*(device const ushort*)(pl + 2)) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint w_lo = uint(*(device const ushort*)(pl + h0 * 2)) | (uint(*(device const ushort*)(pl + h0 * 2 + 2)) << 16);
+            if (sh <= 2) {
+                win = (w_lo >> sh) & 0x3FFFFFFFu;
+            } else {
+                const uint w_hi = uint(*(device const ushort*)(pl + h0 * 2 + 4));
+                win = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFFFFFFu;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        ulong win64;
+        if (lane == 0) {
+            const uint u = uint(*(device const ushort*)(pl)) | (uint(*(device const ushort*)(pl + 2)) << 16);
+            win64 = ulong(u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const ulong raw =
+                ulong(*(device const ushort*)(pl + h0 * 2)) |
+                (ulong(*(device const ushort*)(pl + h0 * 2 + 2)) << 16) |
+                (ulong(*(device const ushort*)(pl + h0 * 2 + 4)) << 32);
+            win64 = raw >> sh;
+        }
+#pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = uint((win64 >> (6 * i)) & 0x3Full);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
+        const uint u = (prev_s << K) | e[s + 2];
+        const uint h = qtip_hash_u_msl(u);
+        out8[2 * s + 0] = float(sk_qtip_reglut_i8(h & 0xFFu, reg_word));
+        out8[2 * s + 1] = float(sk_qtip_reglut_i8((h >> 8) & 0xFFu, reg_word));
     }
 }
 
@@ -857,17 +924,31 @@ inline float sk_eff(device const uchar* blk, int g) {
     return Dh * (float(blk[2 + g]) / 255.0f);
 }
 
+template <int CODE>
+inline void sk_load8_reglut(device const uchar* pl, uint simd_lane, uint reg_word, int idx0, thread float* q) {
+    if (CODE == 12) {
+        qtip_decode_lane_reglut_f<5>(pl, simd_lane, reg_word, q);
+        return;
+    }
+    if (CODE == 13) {
+        qtip_decode_lane_reglut_f<6>(pl, simd_lane, reg_word, q);
+        return;
+    }
+    sk_load8<CODE>(pl, idx0, q);
+}
+
 // a simdgroup computes NT token dot products of one weight row (nsb superblocks); x rows are K floats apart
 template <int CODE, int NT>
 inline void sk_row_dot(device const uchar* rowp, int nsb, device const float* x, int K, int N, int t0, uint lane, thread float* acc) {
     const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
     constexpr int SBB = sk_sb_bytes(CODE);
+    const uint reg_word = (CODE == 12 || CODE == 13) ? SK_QTIP_HALF_LUT_U32[lane & 31] : 0u;
 #pragma clang loop unroll_count(2)
     for (int sb = 0; sb < nsb; ++sb) {
         device const uchar* blk = rowp + sb * SBB;
         const float eff = sk_eff(blk, g);
         float q[8];
-        sk_load8<CODE>(blk + 6, idx0, q);
+        sk_load8_reglut<CODE>(blk + 6, lane, reg_word, idx0, q);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             if (t0 + t >= N) break;
