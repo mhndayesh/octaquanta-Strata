@@ -1737,14 +1737,15 @@ __global__ void __launch_bounds__(512) k_odce8_dense_gemv_q8_persist512_planar(
 }
 
 // 100% odd-symmetric half of kQtipGaussLutI8[0..127] packed as 1 uint32_t per lane (0 B LDS, 0 bank conflicts).
+alignas(16) __device__ __constant__ uint32_t c_d_qtip_half_lut[32] = {
+    0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
+    0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
+    0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
+    0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
+};
+
 __device__ __forceinline__ uint32_t d_qtip_half_lut_word(int lane) {
-    static constexpr uint32_t kHalf[32] = {
-        0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
-        0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
-        0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
-        0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
-    };
-    return kHalf[lane & 31];
+    return c_d_qtip_half_lut[lane & 31];
 }
 
 __device__ __forceinline__ uint32_t d_shfl_u32_w32(uint32_t v, int src_lane) {
