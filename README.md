@@ -108,6 +108,8 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, 1× RX 907
 | **`muse15_qtip25`** | `10.56` | `7.2505` | `846.4` | `703.1` | `25.6` | `36.3` | `63.0` *(2.46×)* |
 
 > **`T-037` Qwen4 `v1.1` Lossless Speedup Stack:** Also unlocks lossless bit-plane `lm_head` (`242.5 MiB`, in-place stream-pack, eliminates old `tiered_head` cold-token loop), 1-Graph Zero-Doorbell MTP + 49K BPE shortlist, default Suffix-Copy (`STRATA_Q4_SUFFIX=1`), opt-in `--tree 16`, adaptive `1024`/`2048` prefill chunks (`5,851 t/s` plain / `5,535 t/s` MTP at `pp2048`), Windows Clang AVX2+FMA+F16C CPU MoE offload, and optional `DFlash-2` companion auto-detect (`*.dflash2.strata`) with silent Tier 1 fallback. Verified on RX 9070 XT `e8p12`: **`105.8–107.4` plain / `196.6–198.5 t/s` MTP2** (2/2 prompts bit-exact `IDENTICAL`).
+>
+> **`T-040` / `T-041` (`v0.5.4`) Lossless Speedup Stack & Strict `nvcc` Fix:** Adds 1-VGPR odd-symmetric `QTIP` `reglut` (`dmode=6/7`, AutoTune `v5`, `0 B` spill on `gfx1201`), fused `.strata v2` `norm+RHT+Q8` / `add+norm+RHT+Q8` / `sigmoid_mul+RHT+Q8`, `G<=16` GQA KV-read halving, 2-stage batched argmax, `k_route_rdna23` routing (`E<=256`), and file-scope `alignas(16) __device__ __constant__` QTIP half-LUT for strict `nvcc`. Post-CR RX 9070 XT `.strata v2`: `e8p12` **`1,028.4 / 37.0`**, `s4k` **`925.8 / 30.6`**, `qtip_mix` **`866.4 / 25.8`**, `qtip30` `859.9 / 26.2`, `qtip25` `859.6 / 25.5` (`graph_parity_64: EXACT_MATCH`); Qwen4 `v1.1 e8p12` + PLE + MTP `--spec 2` **`107.54 plain / 181.96 tok/s IDENTICAL`**.
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/benchmarks/muse15_quality_vs_size.png)
 
@@ -137,7 +139,7 @@ hf download mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata \
 
 ### 2. Build `strata-q4-lite` (or Download Prebuilt Windows Zip)
 
-**Windows 9-Arch ROCm Prebuilt (`v0.5.2`):** Download **`octaquanta-strata-v0.5.2-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.2`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.2)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
+**Windows 9-Arch ROCm Prebuilt (`v0.5.4`):** Download **`octaquanta-strata-v0.5.4-win-x64-rocm-rdna234.zip`** from **[GitHub Releases (`v0.5.4`)](https://github.com/mhndayesh/octaquanta-Strata/releases/tag/v0.5.4)** — includes `strata-q4-lite.exe`, `q4_odce8_gpu_test.exe`, `q4_specmoeoff_cpu_test.exe`, and bundled ROCm runtime DLLs for AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`).
 
 See [`docs/ODCE8_STANDARD.md`](docs/ODCE8_STANDARD.md) for **Windows ROCm Clang+Ninja** and **Apple Silicon Metal** source-build instructions.
 
